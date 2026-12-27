@@ -1235,6 +1235,11 @@ export function AppShell() {
         <AddTopicModal
           exam={state.settings.exam}
           paperId={addTopicPaperId}
+          nextChapterNo={
+            state.topics[state.settings.exam]
+              .filter((t) => t.paperId === addTopicPaperId)
+              .reduce((max, t) => Math.max(max, t.chapterNo), 0) + 1
+          }
           onClose={() => setAddTopicPaperId(null)}
           onCreate={handleCreateCustomTopic}
         />
@@ -1393,11 +1398,12 @@ function FocusTimerPill() {
 interface AddTopicModalProps {
   exam: ExamLevel;
   paperId: string;
+  nextChapterNo: number;
   onClose: () => void;
   onCreate: (topic: Topic) => void;
 }
 
-function AddTopicModal({ exam, paperId, onClose, onCreate }: AddTopicModalProps) {
+function AddTopicModal({ exam, paperId, nextChapterNo, onClose, onCreate }: AddTopicModalProps) {
   const paper = PAPERS[exam].find((p) => p.id === paperId) ?? PAPERS[exam][0];
   const [name, setName] = useState('');
   const [moduleName, setModuleName] = useState('Custom');
@@ -1422,6 +1428,7 @@ function AddTopicModal({ exam, paperId, onClose, onCreate }: AddTopicModalProps)
       paperId: paper.id,
       group: paper.group,
       module: moduleName.trim() || 'Custom',
+      chapterNo: Math.max(1, nextChapterNo),
       name: cleanName,
       shortName,
       last10Marks: marksArr,

@@ -21,6 +21,7 @@ import type {
   TopicMetrics,
 } from '@/types/study';
 import { formatPct, formatSignedPct } from '@/lib/scoring';
+import { formatChapterRef } from '@/lib/chapters';
 import { diffDays, formatShortDate } from '@/lib/dates';
 import { getSlotTypeLabel } from '@/lib/scheduler';
 import {
@@ -294,10 +295,11 @@ export function PulseView({
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3 text-xs text-ink-secondary">
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] tabular-nums">
               <span>
-                Syllabus{' '}
-                <strong className="font-semibold text-ink">
-                  {formatPct(overall.completionPct)}
-                </strong>
+                Compliant{' '}
+                <strong className="font-semibold text-brand">
+                  {overall.chapterCompliant}/{overall.chapterTotal}
+                </strong>{' '}
+                <span className="text-ink-muted">({formatPct(overall.compliancePct)})</span>
               </span>
               <span className="text-border-strong">·</span>
               <span>
@@ -358,6 +360,12 @@ export function PulseView({
                   {nextMove.topic.shortName}
                 </button>
                 <div className="flex items-center gap-2 font-mono text-[11px] text-ink-muted tabular-nums">
+                  {formatChapterRef(nextMove.topic) ? (
+                    <>
+                      <span>{formatChapterRef(nextMove.topic)}</span>
+                      <span>·</span>
+                    </>
+                  ) : null}
                   <span>{nextMove.topic.module}</span>
                   <span>·</span>
                   <span>{nextMove.frequency}/10 asked</span>
@@ -614,7 +622,7 @@ export function PulseView({
                     </span>
                   </div>
                   <span className="inline-flex items-center gap-1 text-ink-muted transition-colors group-hover:text-ink">
-                    {pm.touchedTopics}/{pm.totalTopics}
+                    {pm.chapterCompliant}/{pm.chapterTotal} ch
                     <ArrowRight
                       className="h-3 w-3 transition-transform group-hover:translate-x-0.5"
                       strokeWidth={1.75}

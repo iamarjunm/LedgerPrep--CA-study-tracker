@@ -22,6 +22,7 @@ import {
   computeTopicMetrics,
   formatPct,
 } from '@/lib/scoring';
+import { formatChapterRef } from '@/lib/chapters';
 import {
   AbcBadge,
   ConfidenceDots,
@@ -751,6 +752,11 @@ function OnboardingModalContent({
                             {showPaperCode ? (
                               <span className="shrink-0 font-mono text-[10px] text-ink-muted">
                                 {pCode}
+                              </span>
+                            ) : null}
+                            {formatChapterRef(m.topic) ? (
+                              <span className="shrink-0 font-mono text-[10px] text-ink-muted tabular-nums">
+                                {formatChapterRef(m.topic)}
                               </span>
                             ) : null}
                             <span className="truncate text-xs font-medium text-ink">

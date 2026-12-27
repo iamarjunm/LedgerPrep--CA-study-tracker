@@ -6,15 +6,17 @@ import {
   Angry,
   Camera,
   CameraOff,
+  CircleDot,
+  Fish,
   Maximize2,
   Meh,
   Minimize2,
   PartyPopper,
   Smile,
-  Sparkles,
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import { playCatVoice, stopCatVoice, type CatVoiceKind } from '@/lib/catVoice';
 
 export type CatMood = 'happy' | 'celebrating' | 'idle' | 'annoyed' | 'angry';
 
@@ -169,12 +171,18 @@ interface SceneHandles {
   blushRightMat: THREE.MeshBasicMaterial;
   auraRing: THREE.Mesh;
   auraMat: THREE.MeshBasicMaterial;
+  scarfMat: THREE.MeshStandardMaterial;
   contactShadow: THREE.Mesh;
   particles: Particle[];
   puffParticles: PuffParticle[];
+  heartParticles: Particle[];
+  fishGroup: THREE.Group;
+  yarnGroup: THREE.Group;
   partyPalette: number[];
   grumpyPalette: number[];
   triggerBurst: (grumpy: boolean) => void;
+  triggerHearts: () => void;
+  triggerTreat: () => void;
   triggerCelebration: () => void;
   triggerPet: (isAngry: boolean) => void;
   triggerMotionWave: () => void;
@@ -208,27 +216,9 @@ interface LiveState {
   lastWaveTriggerTime: number;
   isDark: boolean;
   isSpeaking: boolean;
-}
-
-const VOICE_PROSODY: Record<CatMood, { pitch: number; rate: number }> = {
-  celebrating: { pitch: 1.24, rate: 1.08 },
-  happy: { pitch: 1.18, rate: 1.03 },
-  idle: { pitch: 1.08, rate: 0.98 },
-  annoyed: { pitch: 0.96, rate: 1.08 },
-  angry: { pitch: 0.86, rate: 1.14 },
-};
-
-function formatForSpeech(raw: string): string {
-  return raw
-    .replaceAll('·', ', ')
-    .replaceAll('→', ' to ')
-    .replace(/\+(\d+(\.\d+)?)%/g, 'plus $1 percent')
-    .replace(/-(\d+(\.\d+)?)%/g, 'minus $1 percent')
-    .replace(/(\d+)d\b/g, '$1 days')
-    .replace(/\bP([1-6])\b/g, 'Paper $1')
-    .replace(/\b×/g, ' times ')
-    .replace(/\s+/g, ' ')
-    .trim();
+  treatTimer: number;
+  toyActive: boolean;
+  themeBrandHex: string;
 }
 
 function clamp(value: number, min: number, max: number): number {
@@ -1079,6 +1069,113 @@ function buildMisoScene(canvas: HTMLCanvasElement, live: LiveState): SceneHandle
     live.motionWaveTimer = 1.05;
   };
 
+  // Floating 3D heart pool (for petting, treats & love!)
+  const heartShape = new THREE.Shape();
+  heartShape.moveTo(0, 0.04);
+  heartShape.bezierCurveTo(0, 0.09, -0.09, 0.09, -0.09, 0.02);
+  heartShape.bezierCurveTo(-0.09, -0.05, 0, -0.1, 0, -0.13);
+  heartShape.bezierCurveTo(0, -0.1, 0.09, -0.05, 0.09, 0.02);
+  heartShape.bezierCurveTo(0.09, 0.09, 0, 0.09, 0, 0.04);
+  const heartGeo = track(
+    new THREE.ExtrudeGeometry(heartShape, { depth: 0.028, bevelEnabled: false })
+  );
+  heartGeo.center();
+  const heartMat = track(
+    new THREE.MeshStandardMaterial({
+      color: 0xf472b6,
+      emissive: 0xec4899,
+      emissiveIntensity: 0.25,
+      roughness: 0.4,
+    })
+  );
+  const heartParticles: Particle[] = [];
+  for (let i = 0; i < 8; i += 1) {
+    const mesh = new THREE.Mesh(heartGeo, heartMat);
+    mesh.visible = false;
+    scene.add(mesh);
+    heartParticles.push({
+      mesh,
+      vx: 0,
+      vy: 0,
+      vz: 0,
+      rx: 0,
+      ry: 0,
+      age: 0,
+      life: 1.3,
+      active: false,
+      baseScale: 0.9 + Math.random() * 0.4,
+    });
+  }
+
+  const triggerHearts = () => {
+    for (let i = 0; i < heartParticles.length; i += 1) {
+      const h = heartParticles[i];
+      h.mesh.position.set(
+        (Math.random() - 0.5) * 0.65,
+        1.45 + Math.random() * 0.2,
+        0.25 + Math.random() * 0.15
+      );
+      h.vx = (Math.random() - 0.5) * 0.45;
+      h.vy = 0.65 + Math.random() * 0.45;
+      h.vz = (Math.random() - 0.5) * 0.2;
+      h.rx = 0;
+      h.ry = (Math.random() - 0.5) * 3.5;
+      h.age = -i * 0.06;
+      h.life = 1.25 + Math.random() * 0.35;
+      h.active = true;
+      h.mesh.visible = false;
+    }
+  };
+
+  // Golden 3D fish treat
+  const fishGroup = new THREE.Group();
+  const fishBodyMat = track(
+    new THREE.MeshStandardMaterial({
+      color: 0xf59e0b,
+      emissive: 0xd97706,
+      emissiveIntensity: 0.18,
+      roughness: 0.38,
+      metalness: 0.18,
+    })
+  );
+  const fishBodyGeo = track(new THREE.SphereGeometry(0.11, 14, 12));
+  const fishBody = new THREE.Mesh(fishBodyGeo, fishBodyMat);
+  fishBody.scale.set(1.35, 0.72, 0.46);
+  const fishTailGeo = track(new THREE.ConeGeometry(0.085, 0.14, 6));
+  const fishTail = new THREE.Mesh(fishTailGeo, fishBodyMat);
+  fishTail.rotation.z = Math.PI / 2;
+  fishTail.position.set(-0.17, 0, 0);
+  fishTail.scale.set(1, 1, 0.4);
+  fishGroup.add(fishBody, fishTail);
+  fishGroup.visible = false;
+  scene.add(fishGroup);
+
+  const triggerTreat = () => {
+    live.treatTimer = 1.35;
+    live.celebrationTimer = Math.max(live.celebrationTimer, 1.0);
+    triggerHearts();
+  };
+
+  // Playful orbiting 3D yarn ball toy
+  const yarnGroup = new THREE.Group();
+  const yarnMat = track(
+    new THREE.MeshStandardMaterial({
+      color: 0xe11d48,
+      roughness: 0.85,
+      metalness: 0.0,
+    })
+  );
+  const yarnGeo = track(new THREE.SphereGeometry(0.145, 16, 14));
+  const yarnBall = new THREE.Mesh(yarnGeo, yarnMat);
+  const yarnRingGeo = track(new THREE.TorusGeometry(0.146, 0.015, 6, 20));
+  const yarnBand1 = new THREE.Mesh(yarnRingGeo, scarfStripeMat);
+  yarnBand1.rotation.set(0.6, 0.3, 0);
+  const yarnBand2 = new THREE.Mesh(yarnRingGeo, scarfStripeMat);
+  yarnBand2.rotation.set(-0.5, 1.1, 0.4);
+  yarnGroup.add(yarnBall, yarnBand1, yarnBand2);
+  yarnGroup.visible = false;
+  scene.add(yarnGroup);
+
   return {
     renderer,
     scene,
@@ -1108,12 +1205,18 @@ function buildMisoScene(canvas: HTMLCanvasElement, live: LiveState): SceneHandle
     blushRightMat,
     auraRing,
     auraMat,
+    scarfMat,
     contactShadow,
     particles,
     puffParticles,
+    heartParticles,
+    fishGroup,
+    yarnGroup,
     partyPalette,
     grumpyPalette,
     triggerBurst,
+    triggerHearts,
+    triggerTreat,
     triggerCelebration,
     triggerPet,
     triggerMotionWave,
@@ -1214,6 +1317,9 @@ export function CatAvatar3D({
   const [motionPulse, setMotionPulse] = useState(false);
   const [voiceEnabled, setVoiceEnabled] = useState(true);
   const [isSpeaking, setIsSpeaking] = useState(false);
+  const [toyActive, setToyActive] = useState(false);
+  const [actionMsg, setActionMsg] = useState<string | null>(null);
+  const actionMsgTimerRef = useRef<number | null>(null);
 
   // Reset mood preview & quip cycle cleanly when real study props update
   const [trackedProps, setTrackedProps] = useState({ mood, message, celebrationSeq });
@@ -1233,7 +1339,7 @@ export function CatAvatar3D({
   const moodMeta = MOOD_META[effectiveMood];
   const quipList = MOOD_QUIPS[effectiveMood];
   const displayedMessage =
-    quipIndex >= 0 && quipIndex < quipList.length ? quipList[quipIndex] : message;
+    actionMsg ?? (quipIndex >= 0 && quipIndex < quipList.length ? quipList[quipIndex] : message);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -1272,76 +1378,70 @@ export function CatAvatar3D({
     lastWaveTriggerTime: -10,
     isDark: false,
     isSpeaking: false,
+    treatTimer: 0,
+    toyActive: false,
+    themeBrandHex: '#1b4332',
   });
 
   const voiceEnabledRef = useRef(voiceEnabled);
   useEffect(() => {
     voiceEnabledRef.current = voiceEnabled;
-    if (!voiceEnabled && typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
+    if (!voiceEnabled) {
+      stopCatVoice();
       liveRef.current.isSpeaking = false;
     }
   }, [voiceEnabled]);
 
-  const speak = (text: string, targetMood: CatMood) => {
+  const speak = (kind: CatVoiceKind) => {
     if (!voiceEnabledRef.current) return;
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-    try {
-      const synth = window.speechSynthesis;
-      synth.cancel();
-      const spoken = formatForSpeech(text);
-      if (!spoken) return;
-      const utter = new SpeechSynthesisUtterance(spoken);
-      const voices = synth.getVoices();
-      const preferred =
-        voices.find((v) => /Aria|Samantha|Zira|Google UK English Female|Libby/i.test(v.name)) ??
-        voices.find((v) => v.lang.toLowerCase().startsWith('en'));
-      if (preferred) utter.voice = preferred;
-      const prosody = VOICE_PROSODY[targetMood];
-      utter.pitch = prosody.pitch;
-      utter.rate = prosody.rate;
-      utter.volume = 0.85;
-      utter.onstart = () => {
-        liveRef.current.isSpeaking = true;
-        setIsSpeaking(true);
-      };
-      utter.onend = () => {
-        liveRef.current.isSpeaking = false;
-        setIsSpeaking(false);
-      };
-      utter.onerror = () => {
-        liveRef.current.isSpeaking = false;
-        setIsSpeaking(false);
-      };
-      synth.speak(utter);
-    } catch {
-      // Speech synthesis is optional; fail silently
-    }
+    liveRef.current.isSpeaking = true;
+    setIsSpeaking(true);
+    playCatVoice(kind, () => {
+      liveRef.current.isSpeaking = false;
+      setIsSpeaking(false);
+    });
   };
 
   useEffect(() => {
     return () => {
-      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-        window.speechSynthesis.cancel();
+      stopCatVoice();
+      if (actionMsgTimerRef.current !== null) {
+        window.clearTimeout(actionMsgTimerRef.current);
       }
     };
   }, []);
+
+  const flashActionMsg = (text: string, ms = 2200) => {
+    setActionMsg(text);
+    if (actionMsgTimerRef.current !== null) {
+      window.clearTimeout(actionMsgTimerRef.current);
+    }
+    actionMsgTimerRef.current = window.setTimeout(() => {
+      setActionMsg(null);
+      actionMsgTimerRef.current = null;
+    }, ms);
+  };
 
   // Sync effective mood into animation ref
   useEffect(() => {
     liveRef.current.mood = effectiveMood;
   }, [effectiveMood]);
 
-  // Trigger 3D celebration sequence & congratulatory voice when study activity increments celebrationSeq
+  // Trigger 3D celebration sequence & joyful cat chirp when study activity increments celebrationSeq
   useEffect(() => {
     if (celebrationSeq > lastCelebrationSeqRef.current) {
       lastCelebrationSeqRef.current = celebrationSeq;
       sceneRef.current?.triggerCelebration();
-      speak(message, 'celebrating');
+      sceneRef.current?.triggerHearts();
+      speak('celebrating');
     } else {
       lastCelebrationSeqRef.current = celebrationSeq;
     }
-  }, [celebrationSeq, message]);
+  }, [celebrationSeq]);
+
+  useEffect(() => {
+    liveRef.current.toyActive = toyActive;
+  }, [toyActive]);
 
   // Stop webcam cleanly helper
   const stopCamera = () => {
@@ -1467,9 +1567,15 @@ export function CatAvatar3D({
     const resizeObserver = new ResizeObserver(resizeToContainer);
     resizeObserver.observe(container);
 
-    // Watch html.dark & data-theme changes cleanly so mood aura stays crisp across all 5 themes
+    // Watch html.dark & data-theme changes so mood aura & scarf tint match all 5 themes
+    const readBrandHex = () => {
+      const val = getComputedStyle(document.documentElement).getPropertyValue('--brand').trim();
+      if (val) live.themeBrandHex = val;
+    };
+    readBrandHex();
     const themeObserver = new MutationObserver(() => {
       live.isDark = document.documentElement.classList.contains('dark');
+      readBrandHex();
     });
     themeObserver.observe(document.documentElement, {
       attributes: true,
@@ -1596,6 +1702,9 @@ export function CatAvatar3D({
       }
       if (live.motionWaveTimer > 0) {
         live.motionWaveTimer = Math.max(0, live.motionWaveTimer - dt);
+      }
+      if (live.treatTimer > 0) {
+        live.treatTimer = Math.max(0, live.treatTimer - dt);
       }
 
       const activeMood = live.mood;
@@ -2041,6 +2150,76 @@ export function CatAvatar3D({
         p.mesh.scale.setScalar(Math.max(0.001, scale));
       }
 
+      // Floating 3D hearts (pet / treat / celebration!)
+      for (const h of handles.heartParticles) {
+        if (!h.active) continue;
+        h.age += dt;
+        if (h.age < 0) continue;
+        if (h.age >= h.life) {
+          h.active = false;
+          h.mesh.visible = false;
+          continue;
+        }
+        h.mesh.visible = true;
+        h.mesh.position.x += (h.vx + Math.sin(t * 4 + h.age * 5) * 0.14) * dt;
+        h.mesh.position.y += h.vy * dt;
+        h.mesh.position.z += h.vz * dt;
+        h.mesh.rotation.y += h.ry * dt;
+        const lifeT = h.age / h.life;
+        const pop = lifeT < 0.2 ? lifeT / 0.2 : lifeT > 0.7 ? (1 - lifeT) / 0.3 : 1;
+        h.mesh.scale.setScalar(Math.max(0.001, h.baseScale * pop));
+      }
+
+      // Golden 3D fish treat arc
+      if (live.treatTimer > 0) {
+        const p = 1 - live.treatTimer / 1.35;
+        if (p < 0.58) {
+          const arcT = p / 0.58;
+          handles.fishGroup.visible = true;
+          handles.fishGroup.position.set(
+            THREE.MathUtils.lerp(1.05, 0.0, arcT),
+            THREE.MathUtils.lerp(0.6, 1.08, arcT) + Math.sin(arcT * Math.PI) * 0.65,
+            THREE.MathUtils.lerp(0.25, 0.42, arcT)
+          );
+          handles.fishGroup.rotation.z = arcT * Math.PI * 2;
+          handles.fishGroup.scale.setScalar(1.0);
+        } else {
+          // Chomp shrink!
+          const chompT = (p - 0.58) / 0.42;
+          handles.fishGroup.visible = chompT < 0.75;
+          handles.fishGroup.position.set(0, 1.05 + Math.sin(t * 32) * 0.03, 0.4);
+          handles.fishGroup.scale.setScalar(Math.max(0.01, 1 - chompT * 1.3));
+        }
+      } else {
+        handles.fishGroup.visible = false;
+      }
+
+      // Orbiting 3D yarn ball toy
+      if (live.toyActive) {
+        handles.yarnGroup.visible = true;
+        const orbitA = t * 2.1;
+        handles.yarnGroup.position.set(
+          Math.cos(orbitA) * 0.92,
+          0.34 + Math.abs(Math.sin(t * 4.2)) * 0.24,
+          Math.sin(orbitA) * 0.58 + 0.22
+        );
+        handles.yarnGroup.rotation.x += dt * 4.5;
+        handles.yarnGroup.rotation.z += dt * 3.1;
+        // Cute alternating paw bats when toy is out
+        handles.pawLeftPivot.rotation.x = damp(handles.pawLeftPivot.rotation.x, -0.75 - Math.max(0, Math.sin(t * 5.2)) * 0.85, 10, dt);
+        handles.pawRightPivot.rotation.x = damp(handles.pawRightPivot.rotation.x, -0.75 - Math.max(0, -Math.sin(t * 5.2)) * 0.85, 10, dt);
+      } else {
+        handles.yarnGroup.visible = false;
+      }
+
+      // Sync knit scarf tint softly with the active theme's --brand color
+      try {
+        targetColor.set(live.themeBrandHex || '#1b4332');
+        handles.scarfMat.color.lerp(targetColor, clamp(dt * 5, 0, 1));
+      } catch {
+        // Ignore malformed CSS variable
+      }
+
       if (container.clientWidth > 0 && container.clientHeight > 0) {
         handles.renderer.render(handles.scene, handles.camera);
       }
@@ -2100,12 +2279,29 @@ export function CatAvatar3D({
     if (!live.dragMoved) {
       const grumpy = effectiveMood === 'angry';
       sceneRef.current?.triggerPet(grumpy);
+      if (!grumpy) sceneRef.current?.triggerHearts();
       onPet?.();
-      const petLine = grumpy
-        ? MOOD_QUIPS.angry[Math.floor(Math.random() * MOOD_QUIPS.angry.length)]
-        : MOOD_QUIPS.happy[Math.floor(Math.random() * MOOD_QUIPS.happy.length)];
-      speak(petLine, grumpy ? 'angry' : 'happy');
+      speak(grumpy ? 'angry' : 'pet');
     }
+  };
+
+  const handleFeedTreat = () => {
+    sceneRef.current?.triggerTreat();
+    flashActionMsg('Mrrp! Nom nom nom~');
+    speak('treat');
+  };
+
+  const handleToggleToy = () => {
+    setToyActive((prev) => {
+      const next = !prev;
+      if (next) {
+        flashActionMsg('Prrrt? Catch the yarn!');
+        speak('play');
+      } else {
+        setActionMsg(null);
+      }
+      return next;
+    });
   };
 
   const handlePreviewMoodClick = (nextMood: CatMood) => {
@@ -2118,15 +2314,15 @@ export function CatAvatar3D({
     setQuipIndex(-1);
     if (nextMood === 'celebrating') {
       sceneRef.current?.triggerCelebration();
+      sceneRef.current?.triggerHearts();
     }
-    speak(MOOD_QUIPS[nextMood][0], nextMood);
+    speak(nextMood);
   };
 
   const handleBubbleClick = () => {
     const nextIdx = quipIndex + 1 >= quipList.length ? -1 : quipIndex + 1;
     setQuipIndex(nextIdx);
-    const nextLine = nextIdx >= 0 ? quipList[nextIdx] : message;
-    speak(nextLine, effectiveMood);
+    speak(effectiveMood);
   };
 
   const handleMinimize = () => {
@@ -2183,39 +2379,37 @@ export function CatAvatar3D({
         </span>
       </button>
 
-      {/* Expanded compact editorial card (fixed bottom-right, 220px wide) */}
+      {/* Free-flowing unboxed 3D Miso stage directly on the page */}
       <aside
         aria-label="Miso 3D study companion"
-        className={`${cardVisibilityClass} animate-pop-in fixed bottom-16 right-3 z-40 w-[220px] flex-col gap-2 lg:bottom-5 lg:right-5`}
+        className={`${cardVisibilityClass} animate-pop-in pointer-events-none fixed bottom-16 right-2 z-40 w-[232px] flex-col items-center lg:bottom-4 lg:right-4`}
       >
-        {/* Crisp clickable speech bubble above Miso */}
+        {/* Soft floating speech pill above Miso's ears */}
         <button
           type="button"
           onClick={handleBubbleClick}
-          title={awayTooltip ?? 'Click for a fresh note from Miso'}
-          className="card-surface group relative rounded-xl px-3 py-2 text-left transition-colors hover:border-border-strong"
+          title={awayTooltip ?? 'Click to hear Miso'}
+          className="pointer-events-auto group relative mb-[-8px] max-w-[216px] cursor-pointer rounded-2xl border border-border/80 bg-surface/90 px-3 py-1.5 text-left shadow-sm backdrop-blur-md transition-all hover:border-border-strong hover:bg-surface"
         >
-          <div className="mb-1 flex items-center justify-between gap-2">
+          <div className="mb-0.5 flex items-center justify-between gap-2">
             <div className="flex items-center gap-1.5">
               <span className={`h-1.5 w-1.5 rounded-full ${moodMeta.dotClass}`} />
               <span className="text-[10px] font-semibold uppercase tracking-[0.06em] text-ink-secondary">
                 Miso
               </span>
               {isSpeaking && (
-                <span className="inline-flex h-2.5 items-end gap-[2px]" aria-label="Speaking">
+                <span className="inline-flex h-2.5 items-end gap-[2px]" aria-label="Purring">
                   <span className="animate-eq-bar h-full w-[2px] rounded-full bg-brand" />
                   <span className="animate-eq-bar h-full w-[2px] rounded-full bg-brand [animation-delay:140ms]" />
                   <span className="animate-eq-bar h-full w-[2px] rounded-full bg-brand [animation-delay:280ms]" />
                 </span>
               )}
               {streakDays > 0 && (
-                <span className="tabular-nums text-[10px] text-ink-muted">
-                  · {streakDays}d
-                </span>
+                <span className="tabular-nums text-[10px] text-ink-muted">· {streakDays}d</span>
               )}
             </div>
             <div className="flex items-center gap-1">
-              {cameraStatus === 'active' && (
+              {cameraStatus === 'active' ? (
                 <span className="inline-flex items-center gap-1 rounded-full bg-brand-soft px-1.5 py-0.5 text-[9px] font-medium text-brand">
                   <span
                     className={`h-1.5 w-1.5 rounded-full bg-brand transition-opacity ${
@@ -2224,8 +2418,7 @@ export function CatAvatar3D({
                   />
                   MoCap
                 </span>
-              )}
-              {cameraStatus !== 'active' && deltaLabel && (
+              ) : deltaLabel ? (
                 <span
                   className={`tabular-nums rounded-full px-1.5 py-0.5 text-[9px] font-medium ${
                     todayDeltaPct > 0
@@ -2235,164 +2428,175 @@ export function CatAvatar3D({
                 >
                   {deltaLabel}
                 </span>
-              )}
-            </div>
-          </div>
-          <p className="line-clamp-2 text-[11.5px] leading-[1.35] text-ink">
-            {displayedMessage}
-          </p>
-        </button>
-
-        {/* Tactile 3D stage card */}
-        <div className="card-surface relative overflow-hidden rounded-2xl shadow-[var(--shadow-pop)]">
-          {/* Top micro controls */}
-          <div className="pointer-events-none absolute inset-x-0 top-0 z-10 flex items-center justify-between px-2 pt-2">
-            <span
-              className={`pointer-events-auto inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[9.5px] font-medium ${moodMeta.badgeBgClass} ${moodMeta.badgeTextClass}`}
-            >
-              <Sparkles className="h-2.5 w-2.5" />
-              {previewMood ? `${moodMeta.label}*` : moodMeta.label}
-            </span>
-            <button
-              type="button"
-              onClick={handleMinimize}
-              aria-label="Minimize Miso"
-              className="pointer-events-auto flex h-6 w-6 items-center justify-center rounded-md text-ink-muted transition-colors hover:bg-surface-subtle hover:text-ink"
-            >
-              <Minimize2 className="h-3.5 w-3.5" />
-            </button>
-          </div>
-
-          {/* 3D Canvas Stage */}
-          <div
-            ref={containerRef}
-            className="relative h-[176px] w-full bg-[radial-gradient(circle_at_50%_62%,var(--surface-subtle)_0%,var(--surface)_74%)]"
-          >
-            {webglFailed ? (
-              <div
-                onClick={() => onPet?.()}
-                role="button"
-                tabIndex={0}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault();
-                    onPet?.();
-                  }
-                }}
-                className="flex h-full w-full cursor-pointer items-center justify-center"
-              >
-                <MisoSvgFallback mood={effectiveMood} />
-              </div>
-            ) : (
-              <canvas
-                ref={canvasRef}
-                onPointerDown={handleCanvasPointerDown}
-                onPointerMove={handleCanvasPointerMove}
-                onPointerUp={handleCanvasPointerUp}
-                onPointerCancel={handleCanvasPointerUp}
-                aria-label="Interactive 3D cat Miso — drag to spin, tap to pet"
-                className="block h-full w-full cursor-grab touch-none active:cursor-grabbing"
-              />
-            )}
-
-            {/* Tiny mirrored webcam preview thumbnail while MoCap is active */}
-            <div
-              className={`absolute bottom-2 left-2 z-10 overflow-hidden rounded-md border border-border bg-surface transition-opacity ${
-                cameraStatus === 'active'
-                  ? 'opacity-100'
-                  : 'pointer-events-none opacity-0'
-              }`}
-            >
-              <video
-                ref={videoRef}
-                muted
-                playsInline
-                className="h-[36px] w-[48px] -scale-x-100 object-cover"
-              />
-              <span
-                className={`absolute right-1 top-1 h-2 w-2 rounded-full ring-1 ring-surface transition-transform ${
-                  motionPulse ? 'scale-125 bg-brand' : 'scale-100 bg-brand/55'
-                }`}
-              />
-            </div>
-          </div>
-
-          {/* Slim bottom toolbar: mood preview dots + camera toggle */}
-          <div className="flex items-center justify-between border-t border-border bg-surface px-2 py-1.5">
-            <div className="flex items-center gap-0.5" role="group" aria-label="Mood preview">
-              {PREVIEW_MOODS.map(({ mood: targetMood, label, Icon }) => {
-                const isActive = previewMood === targetMood;
-                return (
-                  <button
-                    key={targetMood}
-                    type="button"
-                    onClick={() => handlePreviewMoodClick(targetMood)}
-                    title={label}
-                    aria-label={label}
-                    aria-pressed={isActive}
-                    className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
-                      isActive
-                        ? 'bg-brand-soft text-brand'
-                        : 'text-ink-muted hover:bg-surface-subtle hover:text-ink'
-                    }`}
-                  >
-                    <Icon className="h-3.5 w-3.5" />
-                  </button>
-                );
-              })}
-            </div>
-
-            <div className="flex items-center gap-1">
-              {(cameraStatus === 'denied' || cameraStatus === 'no-camera') && (
-                <span className="text-[9.5px] font-medium text-ink-muted">
-                  {cameraStatus === 'denied' ? 'Denied' : 'No camera'}
+              ) : (
+                <span className={`rounded-full px-1.5 py-0.5 text-[9px] font-medium ${moodMeta.badgeBgClass} ${moodMeta.badgeTextClass}`}>
+                  {moodMeta.label}
                 </span>
               )}
+            </div>
+          </div>
+          <p className="line-clamp-2 text-[11px] leading-[1.35] text-ink">
+            {displayedMessage}
+          </p>
+          {/* Little speech tail */}
+          <span className="absolute -bottom-[5px] left-1/2 h-2.5 w-2.5 -translate-x-1/2 rotate-45 border-b border-r border-border/80 bg-surface/90" />
+        </button>
+
+        {/* Transparent borderless 3D stage — Miso floats directly on the page! */}
+        <div
+          ref={containerRef}
+          className="pointer-events-auto relative h-[206px] w-full bg-transparent"
+        >
+          {webglFailed ? (
+            <div
+              onClick={() => onPet?.()}
+              role="button"
+              tabIndex={0}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  onPet?.();
+                }
+              }}
+              className="flex h-full w-full cursor-pointer items-center justify-center"
+            >
+              <MisoSvgFallback mood={effectiveMood} />
+            </div>
+          ) : (
+            <canvas
+              ref={canvasRef}
+              onPointerDown={handleCanvasPointerDown}
+              onPointerMove={handleCanvasPointerMove}
+              onPointerUp={handleCanvasPointerUp}
+              onPointerCancel={handleCanvasPointerUp}
+              aria-label="Interactive 3D cat Miso — drag to spin, tap to pet"
+              className="block h-full w-full cursor-grab touch-none active:cursor-grabbing"
+            />
+          )}
+
+          {/* Tiny mirrored webcam pip while MoCap is active */}
+          <div
+            className={`pointer-events-none absolute bottom-3 left-2 z-10 overflow-hidden rounded-lg border border-border bg-surface/90 shadow-sm transition-opacity ${
+              cameraStatus === 'active' ? 'opacity-100' : 'opacity-0'
+            }`}
+          >
+            <video
+              ref={videoRef}
+              muted
+              playsInline
+              className="h-[36px] w-[48px] -scale-x-100 object-cover"
+            />
+            <span
+              className={`absolute right-1 top-1 h-2 w-2 rounded-full ring-1 ring-surface transition-transform ${
+                motionPulse ? 'scale-125 bg-brand' : 'scale-100 bg-brand/55'
+              }`}
+            />
+          </div>
+        </div>
+
+        {/* Frosted micro-pill dock underneath Miso (calm at rest, crisp on hover) */}
+        <div className="pointer-events-auto -mt-2 flex items-center gap-0.5 rounded-full border border-border/80 bg-surface/80 px-1.5 py-1 shadow-sm backdrop-blur-md opacity-75 transition-opacity hover:opacity-100">
+          {/* Playful Actions: Fish Treat + Yarn Ball Toy */}
+          <button
+            type="button"
+            onClick={handleFeedTreat}
+            title="Feed fish treat"
+            aria-label="Feed Miso a fish treat"
+            className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-full text-amber transition-colors hover:bg-amber-soft"
+          >
+            <Fish className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={handleToggleToy}
+            title={toyActive ? 'Put yarn ball away' : 'Play with yarn ball'}
+            aria-label="Toggle yarn ball toy"
+            aria-pressed={toyActive}
+            className={`flex h-6 w-6 cursor-pointer items-center justify-center rounded-full transition-colors ${
+              toyActive
+                ? 'bg-rust-soft text-rust'
+                : 'text-ink-muted hover:bg-surface-subtle hover:text-ink'
+            }`}
+          >
+            <CircleDot className="h-3.5 w-3.5" />
+          </button>
+
+          <span className="mx-0.5 h-3.5 w-px bg-border" />
+
+          {/* Mood Preview Icons */}
+          {PREVIEW_MOODS.map(({ mood: targetMood, label, Icon }) => {
+            const isActive = previewMood === targetMood;
+            return (
               <button
+                key={targetMood}
                 type="button"
-                onClick={() => {
-                  setVoiceEnabled((prev) => {
-                    if (prev) setIsSpeaking(false);
-                    return !prev;
-                  });
-                }}
-                title={voiceEnabled ? 'Mute Miso voice' : 'Unmute Miso voice'}
-                aria-label={voiceEnabled ? 'Mute Miso voice' : 'Enable Miso voice'}
-                aria-pressed={voiceEnabled}
-                className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
-                  voiceEnabled
+                onClick={() => handlePreviewMoodClick(targetMood)}
+                title={label}
+                aria-label={label}
+                aria-pressed={isActive}
+                className={`flex h-6 w-6 cursor-pointer items-center justify-center rounded-full transition-colors ${
+                  isActive
                     ? 'bg-brand-soft text-brand'
                     : 'text-ink-muted hover:bg-surface-subtle hover:text-ink'
                 }`}
               >
-                {voiceEnabled ? (
-                  <Volume2 className="h-3.5 w-3.5" />
-                ) : (
-                  <VolumeX className="h-3.5 w-3.5" />
-                )}
+                <Icon className="h-3.5 w-3.5" />
               </button>
-              <button
-                type="button"
-                onClick={handleToggleCamera}
-                disabled={cameraStatus === 'starting'}
-                title={cameraStatus === 'active' ? 'Stop motion capture' : 'Enable webcam motion capture'}
-                aria-label={cameraStatus === 'active' ? 'Disable motion capture' : 'Enable motion capture'}
-                aria-pressed={cameraStatus === 'active'}
-                className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
-                  cameraStatus === 'active'
-                    ? 'bg-brand-soft text-brand'
-                    : 'text-ink-muted hover:bg-surface-subtle hover:text-ink'
-                } ${cameraStatus === 'starting' ? 'opacity-50' : ''}`}
-              >
-                {cameraStatus === 'active' ? (
-                  <Camera className="h-3.5 w-3.5" />
-                ) : (
-                  <CameraOff className="h-3.5 w-3.5" />
-                )}
-              </button>
-            </div>
-          </div>
+            );
+          })}
+
+          <span className="mx-0.5 h-3.5 w-px bg-border" />
+
+          {/* Cat Voice + Webcam MoCap + Minimize */}
+          <button
+            type="button"
+            onClick={() => {
+              setVoiceEnabled((prev) => {
+                if (prev) setIsSpeaking(false);
+                return !prev;
+              });
+            }}
+            title={voiceEnabled ? 'Mute cat voice' : 'Unmute cat voice'}
+            aria-label={voiceEnabled ? 'Mute cat voice' : 'Unmute cat voice'}
+            aria-pressed={voiceEnabled}
+            className={`flex h-6 w-6 cursor-pointer items-center justify-center rounded-full transition-colors ${
+              voiceEnabled
+                ? 'bg-brand-soft text-brand'
+                : 'text-ink-muted hover:bg-surface-subtle hover:text-ink'
+            }`}
+          >
+            {voiceEnabled ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5" />}
+          </button>
+          <button
+            type="button"
+            onClick={handleToggleCamera}
+            disabled={cameraStatus === 'starting'}
+            title={cameraStatus === 'active' ? 'Stop motion capture' : 'Enable webcam motion capture'}
+            aria-label={cameraStatus === 'active' ? 'Disable motion capture' : 'Enable motion capture'}
+            aria-pressed={cameraStatus === 'active'}
+            className={`flex h-6 w-6 cursor-pointer items-center justify-center rounded-full transition-colors ${
+              cameraStatus === 'active'
+                ? 'bg-brand-soft text-brand'
+                : 'text-ink-muted hover:bg-surface-subtle hover:text-ink'
+            } ${cameraStatus === 'starting' ? 'opacity-50' : ''}`}
+          >
+            {cameraStatus === 'active' ? <Camera className="h-3.5 w-3.5" /> : <CameraOff className="h-3.5 w-3.5" />}
+          </button>
+          <button
+            type="button"
+            onClick={handleMinimize}
+            title="Tuck Miso away"
+            aria-label="Minimize Miso"
+            className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-full text-ink-muted transition-colors hover:bg-surface-subtle hover:text-ink"
+          >
+            <Minimize2 className="h-3 w-3" />
+          </button>
         </div>
+        {(cameraStatus === 'denied' || cameraStatus === 'no-camera') && (
+          <span className="mt-1 rounded-full bg-surface/85 px-2 py-0.5 text-[9.5px] font-medium text-ink-muted shadow-xs backdrop-blur-sm">
+            {cameraStatus === 'denied' ? 'Camera denied' : 'No camera'}
+          </span>
+        )}
       </aside>
     </>
   );

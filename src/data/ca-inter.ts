@@ -1,68 +1,109 @@
 import type { AbcTier, GroupId, Topic } from '../types/study';
 
-interface RawTopicDef {
-  id: string;
-  paperId: string;
-  group: GroupId;
-  module: string;
-  name: string;
-  shortName: string;
-  /** Calibrated last-10-attempt marks (oldest -> newest). 0 = not asked. */
-  last10Marks: [number, number, number, number, number, number, number, number, number, number];
-  abcTier: AbcTier;
-  notes: string;
+type Marks10 = [number, number, number, number, number, number, number, number, number, number];
+
+/**
+ * Compact tuple definition for an official ICAI CA Intermediate chapter/unit.
+ * [paperId, group, chapterNo, unitNo (0 if none), module, name, shortName, last10Marks, notes]
+ */
+type ChapterRow = [
+  string,
+  GroupId,
+  number,
+  number,
+  string,
+  string,
+  string,
+  Marks10,
+  string,
+];
+
+function slugifyModule(mod: string): string {
+  return (
+    mod
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '')
+      .slice(0, 6) || 'ch'
+  );
 }
 
-function finalizeTopics(defs: RawTopicDef[]): Topic[] {
-  const byPaper = new Map<string, RawTopicDef[]>();
-  for (const def of defs) {
-    const list = byPaper.get(def.paperId) ?? [];
-    list.push(def);
-    byPaper.set(def.paperId, list);
+function buildInterChapters(rows: ChapterRow[]): Topic[] {
+  const byPaper = new Map<string, ChapterRow[]>();
+  for (const row of rows) {
+    const list = byPaper.get(row[0]) ?? [];
+    list.push(row);
+    byPaper.set(row[0], list);
   }
 
   const out: Topic[] = [];
 
-  for (const [, paperDefs] of byPaper) {
-    const avgs = paperDefs.map((d) => {
-      const sum = d.last10Marks.reduce((acc, v) => acc + v, 0);
-      return Math.round((sum / d.last10Marks.length) * 10) / 10;
+  for (const [, paperRows] of byPaper) {
+    const avgs = paperRows.map((r) => {
+      const sum = r[7].reduce((acc, v) => acc + v, 0);
+      return Math.round((sum / 10) * 10) / 10;
     });
     const totalAvg = avgs.reduce((acc, v) => acc + v, 0);
 
-    // Largest-remainder normalization in tenths so paper weightPct sums to exactly 100.0
+    // Largest-remainder normalization in tenths -> exact 100.0% per paper
     const rawTenths = avgs.map((avg) => (totalAvg > 0 ? (avg / totalAvg) * 1000 : 0));
     const floored = rawTenths.map((v) => Math.floor(v));
     let remainder = 1000 - floored.reduce((acc, v) => acc + v, 0);
-
-    const order = rawTenths
+    const fracOrder = rawTenths
       .map((v, idx) => ({ idx, frac: v - Math.floor(v) }))
       .sort((a, b) => b.frac - a.frac);
-
-    for (let i = 0; i < order.length && remainder > 0; i += 1) {
-      floored[order[i].idx] += 1;
+    for (let i = 0; i < fracOrder.length && remainder > 0; i += 1) {
+      floored[fracOrder[i].idx] += 1;
       remainder -= 1;
     }
 
-    paperDefs.forEach((d, idx) => {
+    // Assign monotonic ABC tiers (~54% A, ~32% B, ~14% C) by avgMarks desc
+    const rankOrder = avgs
+      .map((avg, idx) => ({ idx, avg, w: floored[idx] / 10 }))
+      .sort((a, b) => b.avg - a.avg || a.idx - b.idx);
+
+    const tiers: AbcTier[] = new Array<AbcTier>(paperRows.length).fill('C');
+    let cumW = 0;
+    let tierACutoffAvg = -1;
+    let tierBCutoffAvg = -1;
+
+    for (const item of rankOrder) {
+      if (cumW < 54 || item.avg === tierACutoffAvg) {
+        tiers[item.idx] = 'A';
+        tierACutoffAvg = item.avg;
+      } else if (cumW < 86 || item.avg === tierBCutoffAvg) {
+        tiers[item.idx] = 'B';
+        tierBCutoffAvg = item.avg;
+      } else {
+        tiers[item.idx] = 'C';
+      }
+      cumW += item.w;
+    }
+
+    paperRows.forEach((r, idx) => {
+      const [paperId, group, chapterNo, unitNo, moduleName, name, shortName, marks, notes] = r;
+      const tier = tiers[idx];
+      const modSlug = slugifyModule(moduleName);
+      const id = `${paperId}-${modSlug}-c${chapterNo}${unitNo > 0 ? `u${unitNo}` : ''}`;
       out.push({
-        id: d.id,
+        id,
         exam: 'ca_inter',
-        paperId: d.paperId,
-        group: d.group,
-        module: d.module,
-        name: d.name,
-        shortName: d.shortName,
-        last10Marks: [...d.last10Marks],
+        paperId,
+        group,
+        module: moduleName,
+        chapterNo,
+        ...(unitNo > 0 ? { unitNo } : {}),
+        name,
+        shortName,
+        last10Marks: [...marks],
         avgMarks: avgs[idx],
         weightPct: floored[idx] / 10,
-        abcTier: d.abcTier,
-        important: d.abcTier === 'A',
+        abcTier: tier,
+        important: tier === 'A',
         timesStudied: 0,
         confidence: null,
-        targetPasses: d.abcTier === 'A' ? 4 : d.abcTier === 'B' ? 3 : 2,
+        targetPasses: tier === 'A' ? 4 : tier === 'B' ? 3 : 2,
         lastStudied: null,
-        notes: d.notes,
+        notes,
         isPreset: true,
       });
     });
@@ -72,881 +113,133 @@ function finalizeTopics(defs: RawTopicDef[]): Topic[] {
 }
 
 /**
- * Calibrated 10-attempt chapter weightages for CA Intermediate (New Scheme, 6 papers).
- * Pre-May '24 columns reflect equivalent chapter mappings onto New Scheme boundaries;
- * figures are study-planning calibrations, not official ICAI weightage disclosures.
+ * Official ICAI CA Intermediate (New Scheme) chapter-by-chapter syllabus — 98 chapters/units
+ * across all 6 papers, calibrated to the last 10 CA Intermediate attempts (May '23 – Sep '26).
+ * Pre-May '24 columns map historical equivalents onto New Scheme chapter boundaries;
+ * figures are study-planning calibrations, editable per chapter or via CSV/JSON upload.
  */
-const RAW_CA_INTER_TOPICS: RawTopicDef[] = [
-  // ---------------------------------------------------------------------------
-  // Paper 1: Advanced Accounting (inter-p1, G1) — 12 topics
-  // ---------------------------------------------------------------------------
-  {
-    id: 'inter-p1-as-assets',
-    paperId: 'inter-p1',
-    group: 'G1',
-    module: 'AS',
-    name: 'Asset & Impairment Standards',
-    shortName: 'AS Assets',
-    last10Marks: [12, 18, 10, 16, 15, 14, 18, 14, 16, 15],
-    abcTier: 'A',
-    notes: 'AS 2, 10, 16, 26, 28',
-  },
-  {
-    id: 'inter-p1-consol',
-    paperId: 'inter-p1',
-    group: 'G1',
-    module: 'Company A/c',
-    name: 'Consolidation of Financial Statements',
-    shortName: 'Consolidation',
-    last10Marks: [14, 16, 10, 15, 14, 18, 14, 16, 14, 15],
-    abcTier: 'A',
-    notes: 'AS 21, 23, 27 · MI & goodwill',
-  },
-  {
-    id: 'inter-p1-as-rev',
-    paperId: 'inter-p1',
-    group: 'G1',
-    module: 'AS',
-    name: 'Cash Flow, Revenue & Grant AS',
-    shortName: 'AS Rev & CFS',
-    last10Marks: [10, 15, 12, 16, 14, 14, 12, 15, 14, 14],
-    abcTier: 'A',
-    notes: 'AS 3, 7, 9, 11, 12',
-  },
-  {
-    id: 'inter-p1-amalg',
-    paperId: 'inter-p1',
-    group: 'G1',
-    module: 'Company A/c',
-    name: 'Amalgamation & External Recon.',
-    shortName: 'Amalgamation',
-    last10Marks: [16, 10, 12, 14, 10, 14, 10, 14, 12, 10],
-    abcTier: 'A',
-    notes: 'AS 14 · pooling vs purchase',
-  },
-  {
-    id: 'inter-p1-branch',
-    paperId: 'inter-p1',
-    group: 'G1',
-    module: 'Company A/c',
-    name: 'Branch Accounting',
-    shortName: 'Branch A/c',
-    last10Marks: [12, 10, 14, 12, 10, 12, 12, 8, 12, 10],
-    abcTier: 'A',
-    notes: 'Inland, foreign & debtors',
-  },
-  {
-    id: 'inter-p1-as-disc',
-    paperId: 'inter-p1',
-    group: 'G1',
-    module: 'AS',
-    name: 'Disclosure, EPS & Segment AS',
-    shortName: 'AS Disc & EPS',
-    last10Marks: [8, 10, 8, 12, 8, 10, 8, 12, 8, 10],
-    abcTier: 'B',
-    notes: 'AS 4, 5, 17, 18, 20, 24',
-  },
-  {
-    id: 'inter-p1-as-liab',
-    paperId: 'inter-p1',
-    group: 'G1',
-    module: 'AS',
-    name: 'Provisions, Leases & Tax AS',
-    shortName: 'AS 15, 19, 22, 29',
-    last10Marks: [5, 10, 12, 6, 10, 8, 14, 10, 8, 11],
-    abcTier: 'B',
-    notes: 'AS 15, 19, 22, 29 · deferred tax',
-  },
-  {
-    id: 'inter-p1-fs',
-    paperId: 'inter-p1',
-    group: 'G1',
-    module: 'Company A/c',
-    name: 'Financial Statements of Companies',
-    shortName: 'Final A/c',
-    last10Marks: [12, 10, 6, 12, 8, 6, 10, 8, 10, 6],
-    abcTier: 'B',
-    notes: 'Sch III Div I · managerial rem.',
-  },
-  {
-    id: 'inter-p1-int-recon',
-    paperId: 'inter-p1',
-    group: 'G1',
-    module: 'Company A/c',
-    name: 'Internal Reconstruction',
-    shortName: 'Int. Recon',
-    last10Marks: [10, 10, 0, 8, 10, 8, 0, 8, 10, 8],
-    abcTier: 'B',
-    notes: 'Capital reduction entries',
-  },
-  {
-    id: 'inter-p1-buyback',
-    paperId: 'inter-p1',
-    group: 'G1',
-    module: 'Company A/c',
-    name: 'Buy-back of Securities',
-    shortName: 'Buy-back',
-    last10Marks: [8, 0, 8, 10, 6, 0, 10, 8, 6, 8],
-    abcTier: 'C',
-    notes: 'Sec 68 · 25% & debt-equity',
-  },
-  {
-    id: 'inter-p1-as-intro',
-    paperId: 'inter-p1',
-    group: 'G1',
-    module: 'AS',
-    name: 'Framework, AS 1 & Interim AS 25',
-    shortName: 'AS Framework',
-    last10Marks: [8, 4, 6, 0, 8, 4, 6, 8, 4, 8],
-    abcTier: 'C',
-    notes: 'Level I–IV entities & SMC',
-  },
-  {
-    id: 'inter-p1-as-inv',
-    paperId: 'inter-p1',
-    group: 'G1',
-    module: 'AS',
-    name: 'Accounting for Investments (AS 13)',
-    shortName: 'AS 13 Invest.',
-    last10Marks: [8, 6, 0, 6, 8, 0, 6, 4, 6, 4],
-    abcTier: 'C',
-    notes: 'Ex/cum-int. & reclassification',
-  },
+const INTER_CHAPTER_ROWS: ChapterRow[] = [
+  // ===========================================================================
+  // Paper 1: Advanced Accounting (inter-p1, G1) — 15 official ICAI chapters
+  // ===========================================================================
+  ['inter-p1', 'G1', 1, 0, 'AS', 'Introduction to Accounting Standards', 'Intro to AS', [2, 0, 2, 0, 2, 2, 0, 2, 2, 2], 'Standard-setting & objectives'],
+  ['inter-p1', 'G1', 2, 0, 'AS', 'Framework for Preparation & Presentation of FS', 'FS Framework', [2, 4, 2, 2, 0, 2, 4, 2, 2, 2], 'Qualitative traits & elements'],
+  ['inter-p1', 'G1', 3, 0, 'AS', 'Applicability of Accounting Standards', 'AS Applicability', [4, 2, 4, 2, 4, 2, 4, 2, 4, 2], 'SMC vs non-SMC levels'],
+  ['inter-p1', 'G1', 4, 0, 'AS', 'Presentation & Disclosures-Based AS', 'Presentation AS', [10, 12, 10, 12, 10, 10, 12, 10, 12, 10], 'AS 1, 3, 17, 18, 20, 24, 25'],
+  ['inter-p1', 'G1', 5, 0, 'AS', 'Assets-Based Accounting Standards', 'Assets AS', [16, 18, 14, 18, 16, 16, 18, 16, 18, 16], 'AS 2, 10, 13, 16, 19, 26, 28'],
+  ['inter-p1', 'G1', 6, 0, 'AS', 'Liabilities-Based Accounting Standards', 'Liabilities AS', [6, 5, 6, 8, 6, 8, 6, 8, 6, 8], 'AS 15 & AS 29 provisions'],
+  ['inter-p1', 'G1', 7, 0, 'AS', 'AS Based on Items Impacting Financial Statements', 'FS Impact AS', [10, 10, 12, 10, 12, 10, 12, 10, 10, 12], 'AS 4, 5, 11, 22 deferred tax'],
+  ['inter-p1', 'G1', 8, 0, 'AS', 'Revenue-Based Accounting Standards', 'Revenue AS', [8, 10, 8, 10, 8, 10, 8, 10, 10, 8], 'AS 7 & AS 9 recognition'],
+  ['inter-p1', 'G1', 9, 0, 'AS', 'Other Accounting Standards', 'Other AS (12, 14)', [5, 6, 5, 4, 6, 5, 6, 4, 6, 5], 'AS 12 Govt Grants & AS 14'],
+  ['inter-p1', 'G1', 10, 0, 'AS', 'AS for Consolidated Financial Statements', 'Consolidation AS', [14, 16, 12, 15, 14, 16, 14, 16, 14, 15], 'AS 21, 23, 27 · MI & goodwill'],
+  ['inter-p1', 'G1', 11, 0, 'Company A/c', 'Financial Statements of Companies', 'Company FS', [10, 10, 12, 10, 10, 10, 8, 10, 10, 10], 'Schedule III & Cash Flow'],
+  ['inter-p1', 'G1', 12, 0, 'Company A/c', 'Buyback of Securities', 'Buyback', [4, 6, 6, 4, 6, 6, 6, 6, 4, 6], 'Sec 68 & 3-test limits'],
+  ['inter-p1', 'G1', 13, 0, 'Company A/c', 'Amalgamation of Companies', 'Amalgamation', [14, 10, 12, 14, 10, 14, 10, 14, 12, 10], 'AS 14 merger vs purchase'],
+  ['inter-p1', 'G1', 14, 0, 'Company A/c', 'Internal Reconstruction', 'Internal Recon.', [8, 6, 8, 8, 8, 6, 8, 6, 8, 8], 'Capital reduction entries'],
+  ['inter-p1', 'G1', 15, 0, 'Company A/c', 'Accounting for Branches incl. Foreign Branches', 'Branch A/c', [10, 10, 12, 10, 10, 10, 12, 8, 10, 10], 'Inland, foreign & debtors'],
 
-  // ---------------------------------------------------------------------------
-  // Paper 2: Corporate & Other Laws (inter-p2, G1) — 13 topics
-  // ---------------------------------------------------------------------------
-  {
-    id: 'inter-p2-fema',
-    paperId: 'inter-p2',
-    group: 'G1',
-    module: 'Other Laws',
-    name: 'Foreign Exchange Management Act',
-    shortName: 'FEMA 1999',
-    last10Marks: [6, 8, 12, 10, 14, 12, 14, 12, 14, 12],
-    abcTier: 'A',
-    notes: 'LRS, current vs capital a/c',
-  },
-  {
-    id: 'inter-p2-llp',
-    paperId: 'inter-p2',
-    group: 'G1',
-    module: 'Other Laws',
-    name: 'Limited Liability Partnership Act',
-    shortName: 'LLP Act',
-    last10Marks: [6, 8, 10, 12, 10, 14, 10, 12, 14, 12],
-    abcTier: 'A',
-    notes: 'Incorp., partners & accounts',
-  },
-  {
-    id: 'inter-p2-mgmt',
-    paperId: 'inter-p2',
-    group: 'G1',
-    module: 'Company Law',
-    name: 'Management & Administration',
-    shortName: 'Mgmt & Admin',
-    last10Marks: [14, 10, 12, 8, 12, 10, 12, 10, 8, 12],
-    abcTier: 'A',
-    notes: 'Sec 88–122 · AGM, quorum, proxy',
-  },
-  {
-    id: 'inter-p2-accounts',
-    paperId: 'inter-p2',
-    group: 'G1',
-    module: 'Company Law',
-    name: 'Accounts of Companies & CSR',
-    shortName: 'Accounts & CSR',
-    last10Marks: [10, 12, 8, 12, 10, 10, 8, 12, 10, 10],
-    abcTier: 'A',
-    notes: 'Sec 128–138 · CSR & NFRA',
-  },
-  {
-    id: 'inter-p2-audit',
-    paperId: 'inter-p2',
-    group: 'G1',
-    module: 'Company Law',
-    name: 'Audit & Auditors',
-    shortName: 'Co. Auditors',
-    last10Marks: [12, 8, 10, 10, 8, 12, 10, 8, 10, 10],
-    abcTier: 'A',
-    notes: 'Sec 139–148 · rotation & CARO',
-  },
-  {
-    id: 'inter-p2-charges-dep',
-    paperId: 'inter-p2',
-    group: 'G1',
-    module: 'Company Law',
-    name: 'Acceptance of Deposits & Charges',
-    shortName: 'Deposits & Chg',
-    last10Marks: [10, 12, 8, 6, 12, 10, 10, 8, 12, 8],
-    abcTier: 'A',
-    notes: 'Sec 73–87 · limits & filing',
-  },
-  {
-    id: 'inter-p2-share-cap',
-    paperId: 'inter-p2',
-    group: 'G1',
-    module: 'Company Law',
-    name: 'Share Capital & Debentures',
-    shortName: 'Share Capital',
-    last10Marks: [10, 8, 12, 8, 6, 8, 10, 8, 8, 8],
-    abcTier: 'B',
-    notes: 'Sec 43–72 · sweat eq., buy-back',
-  },
-  {
-    id: 'inter-p2-incorp',
-    paperId: 'inter-p2',
-    group: 'G1',
-    module: 'Company Law',
-    name: 'Incorporation & Allied Matters',
-    shortName: 'Incorporation',
-    last10Marks: [8, 12, 6, 10, 8, 6, 10, 8, 8, 8],
-    abcTier: 'B',
-    notes: 'Sec 3–22 · MOA, AOA, OPC',
-  },
-  {
-    id: 'inter-p2-dividend',
-    paperId: 'inter-p2',
-    group: 'G1',
-    module: 'Company Law',
-    name: 'Declaration & Payment of Dividend',
-    shortName: 'Dividend',
-    last10Marks: [10, 6, 8, 8, 4, 10, 6, 8, 4, 8],
-    abcTier: 'B',
-    notes: 'Sec 123–127 · IEPF & reserves',
-  },
-  {
-    id: 'inter-p2-prospectus',
-    paperId: 'inter-p2',
-    group: 'G1',
-    module: 'Company Law',
-    name: 'Prospectus & Allotment of Sec.',
-    shortName: 'Prospectus',
-    last10Marks: [8, 10, 4, 10, 6, 0, 10, 6, 8, 8],
-    abcTier: 'B',
-    notes: 'Sec 23–42 · shelf & red herring',
-  },
-  {
-    id: 'inter-p2-gca',
-    paperId: 'inter-p2',
-    group: 'G1',
-    module: 'Other Laws',
-    name: 'General Clauses Act, 1897',
-    shortName: 'Gen. Clauses',
-    last10Marks: [10, 8, 6, 4, 8, 6, 4, 8, 6, 4],
-    abcTier: 'C',
-    notes: 'Sec 6, 9, 16, 27 · definitions',
-  },
-  {
-    id: 'inter-p2-ios',
-    paperId: 'inter-p2',
-    group: 'G1',
-    module: 'Other Laws',
-    name: 'Interpretation of Statutes',
-    shortName: 'Interpretation',
-    last10Marks: [8, 6, 8, 4, 6, 8, 0, 6, 8, 6],
-    abcTier: 'C',
-    notes: 'Mischief, harmonious & ejusdem',
-  },
-  {
-    id: 'inter-p2-foreign-co',
-    paperId: 'inter-p2',
-    group: 'G1',
-    module: 'Company Law',
-    name: 'Preliminary & Foreign Companies',
-    shortName: 'Prelim & Foreign',
-    last10Marks: [0, 6, 8, 6, 4, 8, 6, 8, 8, 6],
-    abcTier: 'C',
-    notes: 'Sec 1–2 & 379–393A · 50% rule',
-  },
+  // ===========================================================================
+  // Paper 2: Corporate & Other Laws (inter-p2, G1) — 15 official ICAI chapters
+  // ===========================================================================
+  ['inter-p2', 'G1', 1, 0, 'Company Law', 'Preliminary', 'Preliminary', [4, 2, 4, 2, 4, 2, 4, 2, 4, 2], 'Sec 1–2 definitions & types'],
+  ['inter-p2', 'G1', 2, 0, 'Company Law', 'Incorporation of Company & Matters Incidental', 'Incorporation', [6, 8, 8, 6, 8, 8, 6, 8, 8, 6], 'MOA, AOA, OPC & Sec 8'],
+  ['inter-p2', 'G1', 3, 0, 'Company Law', 'Prospectus and Allotment of Securities', 'Prospectus', [6, 6, 8, 6, 6, 6, 8, 6, 6, 8], 'Sec 23–42 & private placement'],
+  ['inter-p2', 'G1', 4, 0, 'Company Law', 'Share Capital and Debentures', 'Share Capital', [8, 10, 8, 10, 8, 8, 10, 8, 10, 8], 'Sec 43–72 sweat, bonus, deb.'],
+  ['inter-p2', 'G1', 5, 0, 'Company Law', 'Acceptance of Deposits by Companies', 'Deposits', [5, 6, 6, 5, 6, 6, 5, 6, 6, 5], 'Sec 73–76 limits & repayment'],
+  ['inter-p2', 'G1', 6, 0, 'Company Law', 'Registration of Charges', 'Charges', [5, 6, 4, 6, 6, 5, 6, 5, 6, 5], 'Sec 77–87 CHG-1 timelines'],
+  ['inter-p2', 'G1', 7, 0, 'Company Law', 'Management and Administration', 'Management & Admin', [12, 10, 12, 12, 10, 12, 10, 12, 12, 10], 'Sec 88–122 AGM, EGM, proxy'],
+  ['inter-p2', 'G1', 8, 0, 'Company Law', 'Declaration and Payment of Dividend', 'Dividend', [6, 6, 8, 6, 8, 6, 8, 6, 6, 8], 'Sec 123–127 IEPF & reserves'],
+  ['inter-p2', 'G1', 9, 0, 'Company Law', 'Accounts of Companies', 'Company Accounts', [10, 12, 10, 10, 12, 10, 10, 12, 10, 10], 'Sec 128–138 CSR & NFRA'],
+  ['inter-p2', 'G1', 10, 0, 'Company Law', 'Audit and Auditors', 'Audit & Auditors', [10, 10, 10, 12, 10, 10, 12, 10, 10, 12], 'Sec 139–148 rotation & Sec 141'],
+  ['inter-p2', 'G1', 11, 0, 'Company Law', 'Companies Incorporated Outside India', 'Foreign Cos.', [4, 4, 4, 4, 4, 6, 4, 4, 4, 4], 'Sec 379–393 foreign rules'],
+  ['inter-p2', 'G1', 12, 0, 'LLP', 'The Limited Liability Partnership Act, 2008', 'LLP Act 2008', [10, 10, 12, 12, 10, 12, 10, 12, 10, 12], 'Partners, incorporation & conv.'],
+  ['inter-p2', 'G1', 13, 0, 'Other Laws', 'The General Clauses Act, 1897', 'General Clauses', [8, 6, 8, 8, 6, 8, 8, 6, 8, 8], 'Definitions, repeal & notice'],
+  ['inter-p2', 'G1', 14, 0, 'Other Laws', 'Interpretation of Statutes', 'Statute Interp.', [6, 8, 6, 6, 8, 6, 6, 8, 6, 6], 'Heydon, ejusdem & aids'],
+  ['inter-p2', 'G1', 15, 0, 'Other Laws', 'The Foreign Exchange Management Act, 1999', 'FEMA 1999', [10, 10, 12, 10, 12, 12, 12, 10, 12, 12], 'Residential status, LRS & OI'],
 
-  // ---------------------------------------------------------------------------
-  // Paper 3: Taxation — IT 50m & GST 50m (inter-p3, G1) — 14 topics
-  // ---------------------------------------------------------------------------
-  {
-    id: 'inter-p3-itc',
-    paperId: 'inter-p3',
-    group: 'G1',
-    module: 'GST',
-    name: 'Input Tax Credit (ITC)',
-    shortName: 'ITC',
-    last10Marks: [10, 12, 11, 14, 12, 15, 13, 15, 14, 14],
-    abcTier: 'A',
-    notes: 'Sec 16–18 · blocked credits',
-  },
-  {
-    id: 'inter-p3-pgbp',
-    paperId: 'inter-p3',
-    group: 'G1',
-    module: 'Income Tax',
-    name: 'Profits & Gains of Business/Prof.',
-    shortName: 'PGBP',
-    last10Marks: [14, 11, 10, 13, 12, 11, 12, 12, 10, 11],
-    abcTier: 'A',
-    notes: 'Sec 28–44DB · dep., 43B(h)',
-  },
-  {
-    id: 'inter-p3-supply',
-    paperId: 'inter-p3',
-    group: 'G1',
-    module: 'GST',
-    name: 'Supply, Charge & Composition',
-    shortName: 'Supply & RCM',
-    last10Marks: [9, 11, 10, 9, 12, 10, 11, 12, 13, 11],
-    abcTier: 'A',
-    notes: 'Sec 7–10 · RCM & Sch I–III',
-  },
-  {
-    id: 'inter-p3-cg',
-    paperId: 'inter-p3',
-    group: 'G1',
-    module: 'Income Tax',
-    name: 'Capital Gains',
-    shortName: 'Capital Gains',
-    last10Marks: [8, 10, 7, 10, 9, 8, 9, 10, 8, 9],
-    abcTier: 'A',
-    notes: 'Sec 45–55A · 54EC, 112A',
-  },
-  {
-    id: 'inter-p3-pos-ex',
-    paperId: 'inter-p3',
-    group: 'G1',
-    module: 'GST',
-    name: 'Exemptions & Place of Supply',
-    shortName: 'Exempt & PoS',
-    last10Marks: [6, 7, 9, 10, 8, 11, 10, 11, 10, 12],
-    abcTier: 'A',
-    notes: 'Sec 11 & IGST 10–12 domestic',
-  },
-  {
-    id: 'inter-p3-sal',
-    paperId: 'inter-p3',
-    group: 'G1',
-    module: 'Income Tax',
-    name: 'Income from Salaries',
-    shortName: 'Salaries',
-    last10Marks: [10, 8, 9, 7, 10, 9, 8, 9, 10, 8],
-    abcTier: 'A',
-    notes: 'Sec 15–17 · HRA & perquisites',
-  },
-  {
-    id: 'inter-p3-vos',
-    paperId: 'inter-p3',
-    group: 'G1',
-    module: 'GST',
-    name: 'Value of Supply & Time of Supply',
-    shortName: 'VoS & ToS',
-    last10Marks: [7, 10, 8, 10, 9, 8, 10, 8, 9, 9],
-    abcTier: 'B',
-    notes: 'Sec 12–15 · pure agent & disc.',
-  },
-  {
-    id: 'inter-p3-reg-inv',
-    paperId: 'inter-p3',
-    group: 'G1',
-    module: 'GST',
-    name: 'Registration, Invoice & E-Way Bill',
-    shortName: 'Reg. & Invoice',
-    last10Marks: [9, 7, 10, 7, 8, 9, 7, 8, 8, 9],
-    abcTier: 'B',
-    notes: 'Sec 22–34 · e-invoice limits',
-  },
-  {
-    id: 'inter-p3-ded',
-    paperId: 'inter-p3',
-    group: 'G1',
-    module: 'Income Tax',
-    name: 'Deductions & Total Income Calc.',
-    shortName: 'Deductions & TI',
-    last10Marks: [9, 7, 8, 8, 6, 9, 8, 6, 9, 8],
-    abcTier: 'B',
-    notes: 'Ch VI-A · 115BAC default',
-  },
-  {
-    id: 'inter-p3-tds',
-    paperId: 'inter-p3',
-    group: 'G1',
-    module: 'Income Tax',
-    name: 'TDS, TCS & Advance Tax',
-    shortName: 'TDS & TCS',
-    last10Marks: [6, 8, 6, 7, 8, 6, 8, 7, 6, 6],
-    abcTier: 'B',
-    notes: '192–194R, 206C · due dates',
-  },
-  {
-    id: 'inter-p3-hp',
-    paperId: 'inter-p3',
-    group: 'G1',
-    module: 'Income Tax',
-    name: 'Income from House Property',
-    shortName: 'House Property',
-    last10Marks: [8, 6, 6, 6, 6, 8, 4, 6, 6, 6],
-    abcTier: 'B',
-    notes: 'Sec 22–27 · GAV & 24(b)',
-  },
-  {
-    id: 'inter-p3-pay-ret',
-    paperId: 'inter-p3',
-    group: 'G1',
-    module: 'GST',
-    name: 'Payment of Tax, TDS/TCS & Returns',
-    shortName: 'GST Returns',
-    last10Marks: [8, 6, 6, 4, 8, 4, 8, 4, 6, 6],
-    abcTier: 'C',
-    notes: 'Sec 37–52 · PMT-09 & GSTR-1/3B',
-  },
-  {
-    id: 'inter-p3-res-club',
-    paperId: 'inter-p3',
-    group: 'G1',
-    module: 'Income Tax',
-    name: 'Residential Status, Clubbing & Set-off',
-    shortName: 'Res. & Set-off',
-    last10Marks: [7, 8, 4, 6, 4, 5, 6, 4, 4, 4],
-    abcTier: 'C',
-    notes: 'Sec 6, 9, 60–80 · carry-fwd',
-  },
-  {
-    id: 'inter-p3-ifos-roi',
-    paperId: 'inter-p3',
-    group: 'G1',
-    module: 'Income Tax',
-    name: 'Other Sources & Return Filing',
-    shortName: 'IFOS & Returns',
-    last10Marks: [4, 6, 0, 5, 4, 0, 6, 5, 4, 6],
-    abcTier: 'C',
-    notes: 'Sec 56(2)(x), 139(1)–(8A)',
-  },
+  // ===========================================================================
+  // Paper 3: Taxation (inter-p3, G1) — 28 official chapters/units (13 IT + 15 GST)
+  // ===========================================================================
+  ['inter-p3', 'G1', 1, 0, 'Income Tax', 'Basic Concepts', 'IT Basics', [2, 2, 0, 2, 2, 0, 2, 2, 2, 2], 'Rates, surcharge & Sec 115BAC'],
+  ['inter-p3', 'G1', 2, 0, 'Income Tax', 'Residential Status and Scope of Total Income', 'Res. Status', [4, 5, 4, 4, 5, 4, 4, 5, 4, 4], 'Sec 6 & Sec 9 deemed accrual'],
+  ['inter-p3', 'G1', 3, 1, 'Income Tax', 'Heads of Income — Salaries', 'Salaries', [6, 5, 6, 6, 5, 6, 5, 6, 6, 5], 'Perquisites, HRA & retirement'],
+  ['inter-p3', 'G1', 3, 2, 'Income Tax', 'Heads of Income — House Property', 'House Property', [4, 4, 5, 4, 4, 5, 4, 4, 5, 4], 'Sec 22–27 NAV & Sec 24(b)'],
+  ['inter-p3', 'G1', 3, 3, 'Income Tax', 'Heads of Income — PGBP', 'PGBP', [10, 12, 10, 12, 10, 12, 10, 12, 10, 12], 'Sec 32, 40A, 43B, 44AD/ADA'],
+  ['inter-p3', 'G1', 3, 4, 'Income Tax', 'Heads of Income — Capital Gains', 'Capital Gains', [6, 8, 6, 8, 6, 6, 8, 6, 8, 6], 'Sec 45–55 & 54 exemptions'],
+  ['inter-p3', 'G1', 3, 5, 'Income Tax', 'Heads of Income — Other Sources', 'Other Sources', [3, 2, 3, 2, 3, 2, 3, 2, 3, 3], 'Sec 56(2)(x) gifts & dividends'],
+  ['inter-p3', 'G1', 4, 0, 'Income Tax', 'Clubbing of Income', 'Clubbing', [3, 4, 3, 3, 4, 3, 4, 3, 3, 4], 'Sec 60–64 spouse & minor'],
+  ['inter-p3', 'G1', 5, 0, 'Income Tax', 'Aggregation, Set-Off and Carry Forward of Losses', 'Set-Off Losses', [4, 4, 5, 4, 4, 5, 4, 4, 5, 4], 'Sec 70–80 inter-head rules'],
+  ['inter-p3', 'G1', 6, 0, 'Income Tax', 'Deductions from Gross Total Income', 'Deductions VI-A', [5, 6, 5, 6, 5, 5, 6, 5, 6, 5], '80C–80U & 10AA limits'],
+  ['inter-p3', 'G1', 7, 0, 'Income Tax', 'Advance Tax, TDS and TCS', 'TDS / TCS', [6, 5, 6, 6, 5, 6, 6, 5, 6, 6], 'Sec 192–194T & 206C rates'],
+  ['inter-p3', 'G1', 8, 0, 'Income Tax', 'Return of Income and Self-Assessment', 'Return Filing', [3, 3, 4, 3, 3, 4, 3, 4, 3, 3], 'Sec 139(1)–(8A), PAN & 234A–F'],
+  ['inter-p3', 'G1', 9, 0, 'Income Tax', 'Income Tax Liability — Computation & Optimisation', 'Total Income', [8, 8, 8, 8, 8, 8, 8, 8, 8, 8], '115BAC vs Old Regime 14m Q'],
+  ['inter-p3', 'G1', 1, 0, 'GST', 'GST in India — An Introduction', 'GST Intro', [2, 0, 2, 0, 2, 2, 0, 2, 2, 0], 'Constitutional framework'],
+  ['inter-p3', 'G1', 2, 0, 'GST', 'Supply under GST', 'Supply', [4, 5, 4, 5, 4, 4, 5, 4, 4, 5], 'Sec 7, Sch I–III composite'],
+  ['inter-p3', 'G1', 3, 0, 'GST', 'Charge of GST', 'Charge & RCM', [5, 5, 6, 5, 5, 6, 5, 5, 6, 5], 'Sec 9 RCM, ECO & composition'],
+  ['inter-p3', 'G1', 4, 0, 'GST', 'Place of Supply', 'Place of Supply', [5, 6, 5, 6, 5, 6, 5, 6, 5, 6], 'IGST Sec 10 & 12 goods/svc'],
+  ['inter-p3', 'G1', 5, 0, 'GST', 'Exemptions from GST', 'GST Exemptions', [5, 5, 6, 5, 6, 5, 5, 6, 5, 5], 'Healthcare, edu, GTA & agri'],
+  ['inter-p3', 'G1', 6, 0, 'GST', 'Time of Supply', 'Time of Supply', [3, 4, 3, 4, 3, 4, 3, 4, 3, 4], 'Sec 12–13 goods, svc & RCM'],
+  ['inter-p3', 'G1', 7, 0, 'GST', 'Value of Supply', 'Value of Supply', [5, 5, 6, 5, 6, 5, 5, 6, 5, 6], 'Sec 15 inclusions & discounts'],
+  ['inter-p3', 'G1', 8, 0, 'GST', 'Input Tax Credit (ITC)', 'ITC', [12, 10, 12, 10, 12, 12, 10, 12, 10, 12], 'Sec 16–18 blocked credit & setoff'],
+  ['inter-p3', 'G1', 9, 0, 'GST', 'Registration under GST', 'GST Registration', [4, 5, 4, 5, 4, 4, 5, 4, 5, 4], 'Sec 22–30 thresholds & cancel'],
+  ['inter-p3', 'G1', 10, 0, 'GST', 'Tax Invoice, Credit and Debit Notes', 'Tax Invoice', [3, 4, 3, 4, 3, 4, 3, 4, 3, 3], 'Sec 31–34 e-invoice & dynamic QR'],
+  ['inter-p3', 'G1', 11, 0, 'GST', 'Accounts and Records', 'GST Accounts', [2, 0, 2, 2, 0, 2, 2, 0, 2, 2], 'Sec 35–36 retention 72 months'],
+  ['inter-p3', 'G1', 12, 0, 'GST', 'E-Way Bill', 'E-Way Bill', [3, 3, 2, 3, 3, 2, 3, 3, 2, 3], 'Rule 138 validity & limits'],
+  ['inter-p3', 'G1', 13, 0, 'GST', 'Payment of Tax', 'Tax Payment', [4, 4, 3, 4, 4, 4, 4, 3, 4, 4], 'Sec 49–50 ledgers & Rule 86B'],
+  ['inter-p3', 'G1', 14, 0, 'GST', 'TDS and TCS under GST', 'GST TDS/TCS', [2, 3, 2, 3, 2, 3, 2, 3, 2, 3], 'Sec 51–52 rates & limits'],
+  ['inter-p3', 'G1', 15, 0, 'GST', 'Returns under GST', 'GST Returns', [3, 4, 3, 4, 3, 3, 4, 3, 4, 3], 'GSTR-1/3B, QRMP & late fees'],
 
-  // ---------------------------------------------------------------------------
-  // Paper 4: Cost & Mgmt. Accounting (inter-p4, G2) — 13 topics
-  // ---------------------------------------------------------------------------
-  {
-    id: 'inter-p4-marginal',
-    paperId: 'inter-p4',
-    group: 'G2',
-    module: 'Costing',
-    name: 'Marginal Costing',
-    shortName: 'Marginal Cost',
-    last10Marks: [10, 14, 10, 15, 12, 12, 16, 12, 10, 13],
-    abcTier: 'A',
-    notes: 'BEP, P/V, MoS & key factor',
-  },
-  {
-    id: 'inter-p4-standard',
-    paperId: 'inter-p4',
-    group: 'G2',
-    module: 'Costing',
-    name: 'Standard Costing',
-    shortName: 'Standard Cost',
-    last10Marks: [14, 10, 12, 10, 14, 8, 12, 14, 12, 10],
-    abcTier: 'A',
-    notes: 'Material, labour & OH variances',
-  },
-  {
-    id: 'inter-p4-process',
-    paperId: 'inter-p4',
-    group: 'G2',
-    module: 'Costing',
-    name: 'Process, Joint & By-Products',
-    shortName: 'Process Cost',
-    last10Marks: [10, 14, 10, 10, 14, 12, 8, 12, 10, 12],
-    abcTier: 'A',
-    notes: 'Equivalent units, FIFO/WA',
-  },
-  {
-    id: 'inter-p4-overhead',
-    paperId: 'inter-p4',
-    group: 'G2',
-    module: 'Costing',
-    name: 'Overheads (Absorption Method)',
-    shortName: 'Overheads',
-    last10Marks: [12, 8, 10, 12, 8, 10, 10, 14, 10, 8],
-    abcTier: 'A',
-    notes: 'Secondary dist. & MHR',
-  },
-  {
-    id: 'inter-p4-abc',
-    paperId: 'inter-p4',
-    group: 'G2',
-    module: 'Costing',
-    name: 'Activity Based Costing',
-    shortName: 'ABC',
-    last10Marks: [6, 10, 10, 8, 12, 10, 10, 10, 10, 8],
-    abcTier: 'A',
-    notes: 'Cost drivers & pools',
-  },
-  {
-    id: 'inter-p4-budget',
-    paperId: 'inter-p4',
-    group: 'G2',
-    module: 'Costing',
-    name: 'Budgets & Budgetary Control',
-    shortName: 'Budgets',
-    last10Marks: [10, 8, 12, 10, 6, 10, 10, 10, 12, 10],
-    abcTier: 'A',
-    notes: 'Flexible, cash & functional',
-  },
-  {
-    id: 'inter-p4-service',
-    paperId: 'inter-p4',
-    group: 'G2',
-    module: 'Costing',
-    name: 'Service Costing',
-    shortName: 'Service Cost',
-    last10Marks: [8, 10, 6, 10, 8, 8, 10, 8, 6, 10],
-    abcTier: 'B',
-    notes: 'Transport, hotel & hospital',
-  },
-  {
-    id: 'inter-p4-material',
-    paperId: 'inter-p4',
-    group: 'G2',
-    module: 'Costing',
-    name: 'Material Cost',
-    shortName: 'Material Cost',
-    last10Marks: [8, 12, 6, 10, 10, 6, 10, 8, 10, 8],
-    abcTier: 'B',
-    notes: 'EOQ, stock levels, ABC, FIFO',
-  },
-  {
-    id: 'inter-p4-employee',
-    paperId: 'inter-p4',
-    group: 'G2',
-    module: 'Costing',
-    name: 'Employee Cost & Direct Exp.',
-    shortName: 'Employee Cost',
-    last10Marks: [10, 6, 8, 10, 6, 10, 8, 6, 10, 8],
-    abcTier: 'B',
-    notes: 'Halsey, Rowan & turnover',
-  },
-  {
-    id: 'inter-p4-cost-sheet',
-    paperId: 'inter-p4',
-    group: 'G2',
-    module: 'Costing',
-    name: 'Cost Sheet',
-    shortName: 'Cost Sheet',
-    last10Marks: [10, 8, 10, 6, 0, 10, 8, 10, 6, 10],
-    abcTier: 'B',
-    notes: 'Prime, factory, COGS & profit',
-  },
-  {
-    id: 'inter-p4-recon',
-    paperId: 'inter-p4',
-    group: 'G2',
-    module: 'Costing',
-    name: 'Cost Accounting Systems',
-    shortName: 'Cost Systems',
-    last10Marks: [10, 8, 10, 0, 10, 8, 10, 6, 4, 8],
-    abcTier: 'C',
-    notes: 'Integrated, non-int. & recon.',
-  },
-  {
-    id: 'inter-p4-job-batch',
-    paperId: 'inter-p4',
-    group: 'G2',
-    module: 'Costing',
-    name: 'Unit, Job & Batch Costing',
-    shortName: 'Job & Batch',
-    last10Marks: [8, 6, 0, 8, 6, 8, 0, 6, 8, 8],
-    abcTier: 'C',
-    notes: 'EBQ & batch run optimisation',
-  },
-  {
-    id: 'inter-p4-intro',
-    paperId: 'inter-p4',
-    group: 'G2',
-    module: 'Costing',
-    name: 'Intro to Cost & Mgmt. A/c',
-    shortName: 'Cost Intro',
-    last10Marks: [4, 6, 4, 6, 0, 4, 6, 4, 6, 4],
-    abcTier: 'C',
-    notes: 'Cost objects & classification',
-  },
+  // ===========================================================================
+  // Paper 4: Cost & Management Accounting (inter-p4, G2) — 15 official chapters
+  // ===========================================================================
+  ['inter-p4', 'G2', 1, 0, 'Costing', 'Introduction to Cost & Management Accounting', 'Intro Costing', [4, 5, 4, 4, 5, 4, 4, 5, 4, 4], 'Cost classification & theory'],
+  ['inter-p4', 'G2', 2, 0, 'Costing', 'Material Cost', 'Material Cost', [8, 6, 8, 8, 8, 6, 8, 8, 8, 6], 'EOQ, stock levels, FIFO/LIFO'],
+  ['inter-p4', 'G2', 3, 0, 'Costing', 'Employee Cost and Direct Expenses', 'Employee Cost', [6, 8, 6, 8, 6, 8, 6, 8, 6, 8], 'Halsey, Rowan & turnover'],
+  ['inter-p4', 'G2', 4, 0, 'Costing', 'Overheads — Absorption Costing Method', 'Overheads', [10, 8, 10, 10, 8, 10, 10, 8, 10, 10], 'Secondary dist. & MHR'],
+  ['inter-p4', 'G2', 5, 0, 'Costing', 'Activity Based Costing (ABC)', 'ABC Costing', [8, 10, 8, 10, 8, 10, 8, 10, 8, 10], 'Cost drivers & pools'],
+  ['inter-p4', 'G2', 6, 0, 'Costing', 'Cost Sheet', 'Cost Sheet', [10, 8, 10, 8, 10, 8, 10, 8, 10, 8], 'Prime, works, COP & COGS'],
+  ['inter-p4', 'G2', 7, 0, 'Costing', 'Cost Accounting Systems', 'Cost Systems', [8, 6, 8, 6, 8, 6, 8, 6, 8, 6], 'Integrated & reconciliation'],
+  ['inter-p4', 'G2', 8, 0, 'Costing', 'Unit and Batch Costing', 'Unit & Batch', [4, 4, 5, 4, 4, 5, 4, 4, 5, 4], 'EBQ & batch run setup'],
+  ['inter-p4', 'G2', 9, 0, 'Costing', 'Job Costing', 'Job Costing', [4, 2, 4, 4, 2, 4, 4, 2, 4, 4], 'Job card & WIP valuation'],
+  ['inter-p4', 'G2', 10, 0, 'Costing', 'Process and Operation Costing', 'Process Costing', [10, 10, 10, 10, 10, 10, 10, 10, 10, 10], 'Equivalent units FIFO/Wtd avg'],
+  ['inter-p4', 'G2', 11, 0, 'Costing', 'Joint Products and By-Products', 'Joint & By-Prod', [5, 6, 5, 6, 5, 6, 5, 6, 5, 6], 'NRV & split-off apportion'],
+  ['inter-p4', 'G2', 12, 0, 'Costing', 'Service Costing', 'Service Costing', [8, 10, 8, 8, 10, 8, 8, 10, 8, 8], 'Transport, hospital & hotel'],
+  ['inter-p4', 'G2', 13, 0, 'Costing', 'Standard Costing', 'Standard Cost', [10, 12, 10, 12, 10, 12, 10, 12, 10, 12], 'Material, labour & OH variances'],
+  ['inter-p4', 'G2', 14, 0, 'Costing', 'Marginal Costing', 'Marginal Cost', [12, 10, 12, 12, 10, 12, 12, 10, 12, 12], 'CVP, BEP & key-factor mix'],
+  ['inter-p4', 'G2', 15, 0, 'Costing', 'Budgets and Budgetary Control', 'Budgets', [8, 10, 8, 8, 10, 8, 10, 8, 10, 8], 'Flexible, cash & master budget'],
 
-  // ---------------------------------------------------------------------------
+  // ===========================================================================
   // Paper 5: Auditing & Ethics (inter-p5, G2) — 11 official ICAI chapters
-  // ---------------------------------------------------------------------------
-  {
-    id: 'inter-p5-evidence',
-    paperId: 'inter-p5',
-    group: 'G2',
-    module: 'Standards',
-    name: 'Audit Evidence (SA 500–550)',
-    shortName: 'SA 500 Evidence',
-    last10Marks: [12, 14, 16, 13, 18, 15, 14, 16, 15, 14],
-    abcTier: 'A',
-    notes: 'SA 500, 501, 505, 510, 520, 530, 550',
-  },
-  {
-    id: 'inter-p5-items',
-    paperId: 'inter-p5',
-    group: 'G2',
-    module: 'Practical Audit',
-    name: 'Audit of Items of Financial Stmts.',
-    shortName: 'Audit of FS Items',
-    last10Marks: [16, 14, 12, 16, 14, 12, 15, 14, 16, 12],
-    abcTier: 'A',
-    notes: 'PPE, inv., trade rec. & loans',
-  },
-  {
-    id: 'inter-p5-risk',
-    paperId: 'inter-p5',
-    group: 'G2',
-    module: 'Standards',
-    name: 'Risk Assessment & Internal Control',
-    shortName: 'SA 315 & 330',
-    last10Marks: [10, 12, 14, 11, 14, 14, 11, 14, 12, 14],
-    abcTier: 'A',
-    notes: 'SA 315, 330 · IFC & sampling',
-  },
-  {
-    id: 'inter-p5-report',
-    paperId: 'inter-p5',
-    group: 'G2',
-    module: 'Reporting',
-    name: 'Audit Report (SA 700–710)',
-    shortName: 'Audit Report',
-    last10Marks: [14, 10, 11, 13, 12, 11, 13, 11, 10, 13],
-    abcTier: 'A',
-    notes: 'SA 700, 701, 705, 706, CARO',
-  },
-  {
-    id: 'inter-p5-banks',
-    paperId: 'inter-p5',
-    group: 'G2',
-    module: 'Special Audit',
-    name: 'Audit of Banks',
-    shortName: 'Audit of Banks',
-    last10Marks: [8, 12, 10, 8, 12, 10, 10, 12, 12, 10],
-    abcTier: 'A',
-    notes: 'NPA norms, advances & LFAR',
-  },
-  {
-    id: 'inter-p5-special',
-    paperId: 'inter-p5',
-    group: 'G2',
-    module: 'Special Audit',
-    name: 'Audit of Different Entities',
-    shortName: 'Special Entities',
-    last10Marks: [12, 8, 10, 12, 8, 10, 12, 10, 8, 12],
-    abcTier: 'B',
-    notes: 'NGO, trust, govt, coop & LLP',
-  },
-  {
-    id: 'inter-p5-strategy',
-    paperId: 'inter-p5',
-    group: 'G2',
-    module: 'Standards',
-    name: 'Strategy, Planning & Programme',
-    shortName: 'SA 300 Planning',
-    last10Marks: [12, 8, 10, 8, 10, 8, 10, 12, 8, 8],
-    abcTier: 'B',
-    notes: 'SA 300 & 320 materiality',
-  },
-  {
-    id: 'inter-p5-doc',
-    paperId: 'inter-p5',
-    group: 'G2',
-    module: 'Standards',
-    name: 'Audit Documentation',
-    shortName: 'SA 230 Docs',
-    last10Marks: [6, 10, 8, 10, 8, 10, 8, 6, 11, 11],
-    abcTier: 'B',
-    notes: 'SA 230 · assembly & 7-yr retention',
-  },
-  {
-    id: 'inter-p5-ethics',
-    paperId: 'inter-p5',
-    group: 'G2',
-    module: 'Ethics',
-    name: 'Ethics & Terms of Engagement',
-    shortName: 'SA 210 & Ethics',
-    last10Marks: [6, 8, 10, 8, 10, 8, 10, 10, 8, 8],
-    abcTier: 'B',
-    notes: 'SA 210, 220, SQC 1 & threats',
-  },
-  {
-    id: 'inter-p5-completion',
-    paperId: 'inter-p5',
-    group: 'G2',
-    module: 'Standards',
-    name: 'Completion & Review',
-    shortName: 'SA 560–580',
-    last10Marks: [8, 10, 6, 10, 8, 6, 10, 8, 6, 8],
-    abcTier: 'C',
-    notes: 'SA 560, 570, 580, 260, 450',
-  },
-  {
-    id: 'inter-p5-nature',
-    paperId: 'inter-p5',
-    group: 'G2',
-    module: 'Fundamentals',
-    name: 'Nature, Objective & Scope of Audit',
-    shortName: 'SA 200 Nature',
-    last10Marks: [10, 8, 6, 0, 8, 8, 6, 8, 6, 8],
-    abcTier: 'C',
-    notes: 'SA 200 · inherent limitations',
-  },
+  // ===========================================================================
+  ['inter-p5', 'G2', 1, 0, 'Fundamentals', 'Nature, Objective and Scope of Audit', 'Nature of Audit', [6, 8, 6, 8, 6, 8, 6, 6, 8, 6], 'SA 200 & inherent limitations'],
+  ['inter-p5', 'G2', 2, 0, 'Standards', 'Audit Strategy, Audit Planning and Programme', 'Audit Planning', [8, 10, 8, 10, 8, 10, 8, 10, 8, 10], 'SA 300 strategy vs plan'],
+  ['inter-p5', 'G2', 3, 0, 'Standards', 'Risk Assessment and Internal Control', 'Risk & IC', [12, 14, 12, 12, 14, 12, 12, 14, 12, 12], 'SA 315, 320, 330 & IT controls'],
+  ['inter-p5', 'G2', 4, 0, 'Standards', 'Audit Evidence', 'Audit Evidence', [14, 16, 14, 16, 14, 16, 14, 16, 14, 16], 'SA 500–550 sampling & confirm'],
+  ['inter-p5', 'G2', 5, 0, 'Practical Audit', 'Audit of Items of Financial Statements', 'Audit of FS Items', [14, 14, 16, 14, 14, 16, 14, 14, 16, 14], 'Assertions, inventory & PPE'],
+  ['inter-p5', 'G2', 6, 0, 'Standards', 'Audit Documentation', 'Documentation', [8, 8, 10, 8, 8, 8, 10, 8, 8, 10], 'SA 230 file assembly & 7 yrs'],
+  ['inter-p5', 'G2', 7, 0, 'Standards', 'Completion and Review', 'Completion', [8, 8, 8, 8, 8, 8, 8, 8, 8, 8], 'SA 560, 570, 580 & SA 260/265'],
+  ['inter-p5', 'G2', 8, 0, 'Reporting', 'Audit Report', 'Audit Report', [12, 12, 14, 12, 12, 14, 12, 12, 14, 12], 'SA 700, 701, 705, 706 & CARO'],
+  ['inter-p5', 'G2', 9, 0, 'Special Audit', 'Special Features of Audit of Different Entities', 'Entity Audits', [10, 10, 10, 10, 10, 10, 10, 10, 10, 10], 'Govt, NGO, coop, LLP & hotel'],
+  ['inter-p5', 'G2', 10, 0, 'Special Audit', 'Audit of Banks', 'Audit of Banks', [10, 12, 10, 12, 10, 10, 12, 10, 12, 10], 'NPA norms, LFAR & advances'],
+  ['inter-p5', 'G2', 11, 0, 'Ethics', 'Ethics and Terms of Audit Engagements', 'Ethics & SA 210', [8, 10, 10, 8, 10, 10, 8, 10, 10, 8], 'SA 210, SQC 1 & independence'],
 
-  // ---------------------------------------------------------------------------
-  // Paper 6: Financial & Strategic Mgmt. — FM 50m & SM 50m (inter-p6, G2) — 13 topics
-  // ---------------------------------------------------------------------------
-  {
-    id: 'inter-p6-sm-ext',
-    paperId: 'inter-p6',
-    group: 'G2',
-    module: 'SM',
-    name: 'Strategic Analysis: External Env.',
-    shortName: 'SM External',
-    last10Marks: [10, 12, 12, 14, 12, 13, 12, 14, 11, 12],
-    abcTier: 'A',
-    notes: 'PESTLE, Five Forces & KSF',
-  },
-  {
-    id: 'inter-p6-sm-choices',
-    paperId: 'inter-p6',
-    group: 'G2',
-    module: 'SM',
-    name: 'Strategic Choices',
-    shortName: 'SM Choices',
-    last10Marks: [12, 10, 13, 11, 13, 12, 11, 13, 12, 11],
-    abcTier: 'A',
-    notes: 'Ansoff, BCG, GE & grand strat.',
-  },
-  {
-    id: 'inter-p6-sm-int',
-    paperId: 'inter-p6',
-    group: 'G2',
-    module: 'SM',
-    name: 'Strategic Analysis: Internal Env.',
-    shortName: 'SM Internal',
-    last10Marks: [10, 12, 11, 12, 10, 12, 12, 11, 12, 10],
-    abcTier: 'A',
-    notes: 'SWOT, value chain & core comp.',
-  },
-  {
-    id: 'inter-p6-wc',
-    paperId: 'inter-p6',
-    group: 'G2',
-    module: 'FM',
-    name: 'Management of Working Capital',
-    shortName: 'Working Capital',
-    last10Marks: [12, 8, 10, 12, 10, 12, 10, 10, 12, 12],
-    abcTier: 'A',
-    notes: 'Cash cycle, receivables & MPBF',
-  },
-  {
-    id: 'inter-p6-capbud',
-    paperId: 'inter-p6',
-    group: 'G2',
-    module: 'FM',
-    name: 'Investment Decisions (Cap. Bud.)',
-    shortName: 'Capital Budgeting',
-    last10Marks: [10, 12, 10, 8, 11, 9, 11, 10, 11, 8],
-    abcTier: 'A',
-    notes: 'NPV, IRR, PI & unequal lives',
-  },
-  {
-    id: 'inter-p6-coc',
-    paperId: 'inter-p6',
-    group: 'G2',
-    module: 'FM',
-    name: 'Cost of Capital',
-    shortName: 'Cost of Capital',
-    last10Marks: [8, 10, 8, 10, 8, 8, 10, 9, 7, 10],
-    abcTier: 'A',
-    notes: 'Kd, Kp, Ke, WACC & marginal',
-  },
-  {
-    id: 'inter-p6-sm-impl',
-    paperId: 'inter-p6',
-    group: 'G2',
-    module: 'SM',
-    name: 'Strategy Implementation & Structure',
-    shortName: 'SM Structure',
-    last10Marks: [8, 6, 8, 6, 8, 8, 8, 8, 8, 10],
-    abcTier: 'B',
-    notes: 'McKinsey 7S & leadership',
-  },
-  {
-    id: 'inter-p6-sm-eval',
-    paperId: 'inter-p6',
-    group: 'G2',
-    module: 'SM',
-    name: 'Strategic Evaluation & Control',
-    shortName: 'SM Controls',
-    last10Marks: [6, 8, 8, 6, 8, 8, 8, 8, 8, 8],
-    abcTier: 'B',
-    notes: 'BSC, strategic change & audit',
-  },
-  {
-    id: 'inter-p6-capstr',
-    paperId: 'inter-p6',
-    group: 'G2',
-    module: 'FM',
-    name: 'Financing Decisions — Cap. Struct.',
-    shortName: 'Capital Structure',
-    last10Marks: [10, 6, 8, 9, 8, 6, 9, 6, 8, 6],
-    abcTier: 'B',
-    notes: 'NI, NOI, MM & EBIT–EPS',
-  },
-  {
-    id: 'inter-p6-ratio',
-    paperId: 'inter-p6',
-    group: 'G2',
-    module: 'FM',
-    name: 'Financial Analysis & Planning',
-    shortName: 'Ratio Analysis',
-    last10Marks: [8, 8, 7, 6, 8, 9, 6, 8, 7, 7],
-    abcTier: 'B',
-    notes: 'Liquidity, solvency & DuPont',
-  },
-  {
-    id: 'inter-p6-lev',
-    paperId: 'inter-p6',
-    group: 'G2',
-    module: 'FM',
-    name: 'Financing Decisions — Leverages',
-    shortName: 'Leverages',
-    last10Marks: [6, 8, 6, 8, 6, 4, 8, 6, 6, 6],
-    abcTier: 'B',
-    notes: 'DOL, DFL, DCL & risk link',
-  },
-  {
-    id: 'inter-p6-sm-intro',
-    paperId: 'inter-p6',
-    group: 'G2',
-    module: 'SM',
-    name: 'Intro to Strategic Management',
-    shortName: 'SM Intro',
-    last10Marks: [10, 8, 5, 6, 5, 4, 5, 6, 6, 5],
-    abcTier: 'C',
-    notes: 'Vision, mission & hierarchy',
-  },
-  {
-    id: 'inter-p6-div',
-    paperId: 'inter-p6',
-    group: 'G2',
-    module: 'FM',
-    name: 'Dividend Decisions',
-    shortName: 'Dividend Policy',
-    last10Marks: [6, 0, 6, 6, 6, 6, 4, 6, 6, 6],
-    abcTier: 'C',
-    notes: 'Walter, Gordon & MM models',
-  },
-  {
-    id: 'inter-p6-fm-intro',
-    paperId: 'inter-p6',
-    group: 'G2',
-    module: 'FM',
-    name: 'Scope, Sources of Finance & TVM',
-    shortName: 'Finance Sources',
-    last10Marks: [5, 5, 4, 0, 4, 5, 0, 5, 5, 5],
-    abcTier: 'C',
-    notes: 'Bonds, leasing & TVM',
-  },
+  // ===========================================================================
+  // Paper 6: FM & SM (inter-p6, G2) — 14 official chapters (9 FM + 5 SM)
+  // ===========================================================================
+  ['inter-p6', 'G2', 1, 0, 'FM', 'Scope and Objectives of Financial Management', 'FM Scope', [2, 2, 2, 0, 2, 2, 2, 0, 2, 2], 'Wealth vs profit max'],
+  ['inter-p6', 'G2', 2, 0, 'FM', 'Types of Financing', 'Types of Finance', [3, 4, 3, 4, 3, 4, 3, 4, 3, 4], 'Debt, equity, lease & venture'],
+  ['inter-p6', 'G2', 3, 0, 'FM', 'Financial Analysis and Planning — Ratio Analysis', 'Ratio Analysis', [6, 8, 6, 8, 6, 8, 6, 8, 6, 8], 'BS reconstruction & DuPont'],
+  ['inter-p6', 'G2', 4, 0, 'FM', 'Cost of Capital', 'Cost of Capital', [8, 8, 10, 8, 8, 10, 8, 8, 10, 8], 'Kd, Kp, Ke, CAPM & WACC'],
+  ['inter-p6', 'G2', 5, 0, 'FM', 'Financing Decisions — Capital Structure', 'Capital Struct.', [8, 6, 8, 6, 8, 6, 8, 6, 8, 6], 'EBIT-EPS, NI, NOI & MM'],
+  ['inter-p6', 'G2', 6, 0, 'FM', 'Financing Decisions — Leverages', 'Leverages', [6, 6, 8, 6, 6, 8, 6, 6, 8, 6], 'DOL, DFL, DCL & financial BEP'],
+  ['inter-p6', 'G2', 7, 0, 'FM', 'Investment Decisions (Capital Budgeting)', 'Cap. Budgeting', [10, 10, 8, 10, 10, 8, 10, 10, 8, 10], 'NPV, IRR, PI & replacement'],
+  ['inter-p6', 'G2', 8, 0, 'FM', 'Dividend Decision', 'Dividend Dec.', [4, 6, 4, 6, 4, 6, 4, 6, 4, 6], 'Walter, Gordon & MM model'],
+  ['inter-p6', 'G2', 9, 0, 'FM', 'Management of Working Capital', 'Working Capital', [10, 12, 10, 12, 10, 12, 10, 12, 10, 12], 'Op. cycle, cash, debtors & inv.'],
+  ['inter-p6', 'G2', 1, 0, 'SM', 'Introduction to Strategic Management', 'Intro to SM', [8, 6, 8, 8, 6, 8, 8, 6, 8, 8], 'Levels & strategic intent'],
+  ['inter-p6', 'G2', 2, 0, 'SM', 'Strategic Analysis: External Environment', 'SM External Env', [12, 14, 12, 12, 14, 12, 12, 14, 12, 12], 'PESTLE, Porter 5 Forces & PLC'],
+  ['inter-p6', 'G2', 3, 0, 'SM', 'Strategic Analysis: Internal Environment', 'SM Internal Env', [12, 10, 12, 12, 10, 12, 12, 10, 12, 12], 'SWOT, Ansoff, BCG & GE Matrix'],
+  ['inter-p6', 'G2', 4, 0, 'SM', 'Strategic Choices', 'Strategic Choices', [12, 12, 14, 12, 12, 14, 12, 12, 14, 12], 'Generic, turnaround & M&A'],
+  ['inter-p6', 'G2', 5, 0, 'SM', 'Strategy Implementation and Evaluation', 'SM Impl. & Eval', [14, 14, 12, 14, 14, 12, 14, 14, 12, 14], 'Structure, McKinsey 7S & control'],
 ];
 
-export const CA_INTER_TOPICS: Topic[] = finalizeTopics(RAW_CA_INTER_TOPICS);
+export const CA_INTER_TOPICS: Topic[] = buildInterChapters(INTER_CHAPTER_ROWS);

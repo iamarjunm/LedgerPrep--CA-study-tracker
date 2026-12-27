@@ -25,6 +25,8 @@ type CanonicalField =
   | 'paper'
   | 'group'
   | 'module'
+  | 'chapterNo'
+  | 'unitNo'
   | 'name'
   | 'shortName'
   | 'weightPct'
@@ -55,6 +57,12 @@ const HEADER_ALIASES: Record<string, CanonicalField> = {
   section: 'module',
   part: 'module',
   area: 'module',
+  chapter_no: 'chapterNo',
+  chapterno: 'chapterNo',
+  ch: 'chapterNo',
+  ch_no: 'chapterNo',
+  unit_no: 'unitNo',
+  unitno: 'unitNo',
   topic: 'name',
   topic_name: 'name',
   chapter: 'name',
@@ -505,6 +513,12 @@ function normalizeDelimitedRow(
   const shortRaw = typeof rawObj.shortName === 'string' ? rawObj.shortName.trim() : '';
   const moduleRaw = typeof rawObj.module === 'string' ? rawObj.module.trim() : '';
   const notesRaw = typeof rawObj.notes === 'string' ? rawObj.notes.trim() : '';
+  const chNoRaw = parseNumber(rawObj.chapterNo);
+  const chapterNo =
+    chNoRaw !== null && chNoRaw > 0 ? Math.floor(chNoRaw) : rowIndex;
+  const unitNoRaw = parseNumber(rawObj.unitNo);
+  const unitNo =
+    unitNoRaw !== null && unitNoRaw > 0 ? Math.floor(unitNoRaw) : undefined;
 
   const providedId = typeof rawObj.id === 'string' ? rawObj.id.trim() : '';
   const baseId = providedId || `${paper.id}-imp-${slugify(name) || `row-${rowIndex}`}`;
@@ -522,6 +536,8 @@ function normalizeDelimitedRow(
     paperId: paper.id,
     group: parsedGroup ?? paper.group,
     module: moduleRaw || 'General',
+    chapterNo,
+    ...(unitNo ? { unitNo } : {}),
     name,
     shortName: shortRaw || deriveShortName(name),
     last10Marks,
@@ -542,6 +558,12 @@ function mapJsonTopicRecord(entry: Record<string, unknown>): Record<string, unkn
   const mapped: Record<string, unknown> = {};
   if (typeof entry.id === 'string') {
     mapped.id = entry.id;
+  }
+  if (typeof entry.chapterNo === 'number' && Number.isFinite(entry.chapterNo)) {
+    mapped.chapterNo = entry.chapterNo;
+  }
+  if (typeof entry.unitNo === 'number' && Number.isFinite(entry.unitNo)) {
+    mapped.unitNo = entry.unitNo;
   }
   if (typeof entry.isPreset === 'boolean') {
     mapped.isPreset = entry.isPreset;

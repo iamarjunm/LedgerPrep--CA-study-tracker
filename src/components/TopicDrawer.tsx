@@ -16,6 +16,7 @@ import type {
   TopicMetrics,
   TrackingMode,
 } from '@/types/study';
+import { formatChapterRef } from '@/lib/chapters';
 import {
   AbcBadge,
   AttemptSparkStrip,
@@ -155,7 +156,7 @@ function TopicDrawerContent({
           <div className="flex min-w-0 items-center gap-2">
             <AbcBadge tier={topic.abcTier} />
             <span className="rounded-[4px] border border-border bg-surface-subtle px-1.5 py-[2px] font-mono text-[10px] font-medium text-ink-secondary">
-              {paperCode} · {topic.group}
+              {paperCode} · {topic.group}{formatChapterRef(topic) ? ` · ${formatChapterRef(topic)}` : ''}
             </span>
             <span className="truncate text-[11px] text-ink-muted">
               {topic.module}

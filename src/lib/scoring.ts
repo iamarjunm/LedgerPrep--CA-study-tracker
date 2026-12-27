@@ -10,6 +10,7 @@ import type {
   TopicMetrics,
   TrackingMode,
 } from '@/types/study';
+import { chapterStatus } from './chapters';
 import { diffDays, toLocalDateStr } from './dates';
 
 export const STUDY_MASTERY_CURVE = [0, 0.55, 0.78, 0.92, 1.0] as const;
@@ -361,8 +362,13 @@ export function computeOverallMetrics(
     let pMastered = 0;
     let pTierADone = 0;
     let pTierATotal = 0;
+    let pChapterTouched = 0;
+    let pChapterCompliant = 0;
 
     for (const tm of pTopics) {
+      const chStatus = chapterStatus(tm.topic);
+      if (chStatus !== 'untouched') pChapterTouched += 1;
+      if (chStatus === 'compliant') pChapterCompliant += 1;
       const share =
         pTopics.length > 0
           ? pTotalWeight > 0
@@ -406,6 +412,10 @@ export function computeOverallMetrics(
       tierADone: pTierADone,
       tierATotal: pTierATotal,
       remainingMarksEquivalent: (paper.totalMarks * (100 - clampedPaperReadiness)) / 100,
+      chapterTotal: pTopics.length,
+      chapterTouched: pChapterTouched,
+      chapterCompliant: pChapterCompliant,
+      compliancePct: pTopics.length > 0 ? (pChapterCompliant / pTopics.length) * 100 : 0,
     };
   });
 
@@ -445,6 +455,15 @@ export function computeOverallMetrics(
     nextBestAction,
     attemptLabels: ATTEMPT_LABELS[settings.exam] ?? [],
     scopeMarksTotal,
+    chapterTotal: papers.reduce((s, p) => s + p.chapterTotal, 0),
+    chapterTouched: papers.reduce((s, p) => s + p.chapterTouched, 0),
+    chapterCompliant: papers.reduce((s, p) => s + p.chapterCompliant, 0),
+    compliancePct:
+      papers.reduce((s, p) => s + p.chapterTotal, 0) > 0
+        ? (papers.reduce((s, p) => s + p.chapterCompliant, 0) /
+            papers.reduce((s, p) => s + p.chapterTotal, 0)) *
+          100
+        : 0,
   };
 }
 

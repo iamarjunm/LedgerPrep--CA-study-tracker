@@ -30,10 +30,10 @@ export interface GuideAnswer {
 
 export const QUICK_GUIDE_PROMPTS: { id: string; label: string; query: string }[] = [
   { id: 'next', label: 'What next?', query: 'What should I study next?' },
+  { id: 'compliance', label: 'Compliance', query: 'Show chapter compliance' },
   { id: 'weak', label: 'Weak spots', query: 'Show my weak Tier A topics' },
   { id: 'today', label: 'Today', query: "What's on my plan today?" },
   { id: 'ready', label: 'Am I ready?', query: 'Am I ready for the exam?' },
-  { id: 'math', label: 'Scoring', query: 'How is % calculated?' },
 ];
 
 export function buildGuideAnswer(
@@ -87,6 +87,23 @@ export function buildGuideAnswer(
           kind: 'open_topic',
           target: tm.topic.id,
         },
+      })),
+      quickFollowUps: ['What next?', 'Weak spots'],
+    };
+  }
+
+  // Chapter-wise compliance summary
+  if (q.includes('complian') || q.includes('chapter')) {
+    return {
+      id,
+      query: rawQuery,
+      headline: `Chapter compliance: ${overall.chapterCompliant}/${overall.chapterTotal} (${formatPct(overall.compliancePct)})`,
+      cards: overall.papers.map((pm) => ({
+        label: `${pm.paper.code} · ${pm.paper.shortName}`,
+        value: `${pm.chapterCompliant}/${pm.chapterTotal}`,
+        sublabel: `${pm.chapterTouched} started · ${formatPct(pm.compliancePct)} compliant`,
+        tone: pm.compliancePct >= 70 ? 'brand' : pm.compliancePct >= 30 ? 'amber' : 'neutral',
+        action: { label: 'Open', kind: 'open_paper', target: pm.paper.id },
       })),
       quickFollowUps: ['What next?', 'Weak spots'],
     };

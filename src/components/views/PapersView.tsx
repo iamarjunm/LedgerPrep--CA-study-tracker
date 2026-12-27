@@ -17,6 +17,12 @@ import type {
 } from '@/types/study';
 import { formatPct } from '@/lib/scoring';
 import {
+  chapterStatus,
+  compareChapterOrder,
+  formatChapterRef,
+  formatChapterTile,
+} from '@/lib/chapters';
+import {
   AbcBadge,
   AttemptSparkStrip,
   ConfidenceDots,
@@ -37,7 +43,7 @@ export interface PapersViewProps {
 }
 
 type FilterKey = 'all' | 'A' | 'B' | 'C' | 'blindspots' | 'untouched';
-type SortKey = 'weight' | 'jump' | 'confidence' | 'attempts';
+type SortKey = 'chapter' | 'weight' | 'jump' | 'confidence' | 'attempts';
 
 const PAPER_ACCENT_VAR: Record<PaperMeta['accentKey'], string> = {
   emerald: 'var(--brand)',
@@ -75,7 +81,7 @@ export function PapersView({
 }: PapersViewProps) {
   const [filter, setFilter] = useState<FilterKey>('all');
   const [search, setSearch] = useState('');
-  const [sortBy, setSortBy] = useState<SortKey>('weight');
+  const [sortBy, setSortBy] = useState<SortKey>('chapter');
 
   const activePaper = useMemo(() => {
     return (
@@ -124,8 +130,17 @@ export function PapersView({
       return true;
     });
 
+    const moduleOrder = new Map<string, number>();
+    for (const tm of activePaper.topics) {
+      if (!moduleOrder.has(tm.topic.module)) {
+        moduleOrder.set(tm.topic.module, moduleOrder.size);
+      }
+    }
+
     return [...filtered].sort((a, b) => {
       switch (sortBy) {
+        case 'chapter':
+          return compareChapterOrder(a.topic, b.topic, moduleOrder);
         case 'jump':
           return b.nextPassDeltaPct - a.nextPassDeltaPct || b.topic.weightPct - a.topic.weightPct;
         case 'confidence': {
@@ -252,6 +267,12 @@ export function PapersView({
 
         <div className="flex flex-wrap items-center gap-2 sm:justify-end">
           <div className="flex items-center gap-2 font-mono text-[11px] tabular-nums">
+            <span className="rounded-md border border-brand/25 bg-brand-soft px-2 py-1 text-brand">
+              Chapters{' '}
+              <strong className="font-semibold">
+                {activePaper.chapterCompliant}/{activePaper.chapterTotal}
+              </strong>
+            </span>
             <span className="rounded-md border border-border bg-surface-subtle px-2 py-1 text-ink-secondary">
               Tier A{' '}
               <strong className="font-semibold text-ink">
@@ -282,6 +303,66 @@ export function PapersView({
             <Plus className="h-3.5 w-3.5" strokeWidth={2.25} />
             Topic
           </button>
+        </div>
+      </section>
+
+      {/* Chapter-Wise Compliance Map */}
+      <section className="card-surface rounded-2xl p-4 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <span className="font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-ink-muted">
+              Official Chapter Compliance
+            </span>
+            <span className="rounded bg-brand-soft px-1.5 py-0.5 font-mono text-[10px] font-semibold text-brand tabular-nums">
+              {activePaper.chapterCompliant}/{activePaper.chapterTotal} · {formatPct(activePaper.compliancePct)}
+            </span>
+          </div>
+          <div className="flex items-center gap-3 font-mono text-[10px] text-ink-muted">
+            <span className="inline-flex items-center gap-1">
+              <span className="h-2.5 w-2.5 rounded-[3px] bg-brand" />Compliant
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <span className="h-2.5 w-2.5 rounded-[3px] border border-amber/30 bg-amber-soft" />Started
+            </span>
+            <span className="inline-flex items-center gap-1">
+              <span className="h-2.5 w-2.5 rounded-[3px] border border-border bg-surface-subtle" />Pending
+            </span>
+          </div>
+        </div>
+        <div className="flex flex-wrap gap-1.5">
+          {(() => {
+            const moduleOrder = new Map<string, number>();
+            for (const tm of activePaper.topics) {
+              if (!moduleOrder.has(tm.topic.module)) {
+                moduleOrder.set(tm.topic.module, moduleOrder.size);
+              }
+            }
+            const ordered = [...activePaper.topics].sort((a, b) =>
+              compareChapterOrder(a.topic, b.topic, moduleOrder)
+            );
+            return ordered.map((tm) => {
+              const status = chapterStatus(tm.topic);
+              const ref = formatChapterRef(tm.topic);
+              const tile = formatChapterTile(tm.topic);
+              const tone =
+                status === 'compliant'
+                  ? 'bg-brand border-brand text-brand-fg'
+                  : status === 'started'
+                    ? 'bg-amber-soft border-amber/35 text-amber'
+                    : 'bg-surface-subtle border-border text-ink-muted hover:border-border-strong hover:text-ink';
+              return (
+                <button
+                  key={`tile-${tm.topic.id}`}
+                  type="button"
+                  onClick={() => onOpenTopic(tm.topic.id)}
+                  title={`${ref} (${tm.topic.module}) · ${tm.topic.name} · ${tm.topic.timesStudied}/${tm.topic.targetPasses} passes`}
+                  className={`inline-flex h-7 min-w-[30px] cursor-pointer items-center justify-center rounded-md border px-1.5 font-mono text-[11px] font-semibold tabular-nums transition-transform hover:scale-105 ${tone}`}
+                >
+                  {tile}
+                </button>
+              );
+            });
+          })()}
         </div>
       </section>
 
@@ -359,6 +440,7 @@ export function PapersView({
             aria-label="Sort topics"
             className="h-8 cursor-pointer rounded-lg border border-border bg-surface px-2.5 text-xs font-medium text-ink focus:border-brand focus:outline-none"
           >
+            <option value="chapter">Sort: Official Order</option>
             <option value="weight">Sort: Weight %</option>
             <option value="jump">Sort: Next Jump</option>
             <option value="confidence">Sort: Confidence</option>
@@ -426,9 +508,17 @@ export function PapersView({
                               title={t.name}
                               className="flex min-w-0 cursor-pointer items-center gap-2 text-left"
                             >
+                              <span className="shrink-0 font-mono text-[10px] font-semibold text-ink-muted tabular-nums">
+                                {formatChapterRef(t)}
+                              </span>
                               <span className="truncate text-[13px] font-medium text-ink transition-colors group-hover:text-brand">
                                 {t.shortName}
                               </span>
+                              {chapterStatus(t) === 'compliant' ? (
+                                <span className="hidden shrink-0 rounded border border-brand/25 bg-brand-soft px-1 py-0.5 font-mono text-[9px] font-semibold text-brand xl:inline-flex">
+                                  Done
+                                </span>
+                              ) : null}
                               <span className="hidden shrink-0 rounded border border-border bg-surface-subtle px-1.5 py-0.5 text-[10px] font-medium text-ink-muted lg:inline-flex">
                                 {t.module}
                               </span>
@@ -536,7 +626,12 @@ export function PapersView({
                       onClick={() => onOpenTopic(t.id)}
                       className="min-w-0 flex-1 cursor-pointer text-left"
                     >
-                      <div className="truncate text-sm font-medium text-ink">{t.shortName}</div>
+                      <div className="flex items-center gap-1.5">
+                        <span className="shrink-0 font-mono text-[10px] text-ink-muted tabular-nums">
+                          {formatChapterRef(t)}
+                        </span>
+                        <span className="truncate text-sm font-medium text-ink">{t.shortName}</span>
+                      </div>
                       <div className="truncate text-[10px] text-ink-muted">{t.module}</div>
                     </button>
                     <DeltaBadge

@@ -29,7 +29,11 @@ export interface Topic {
   exam: ExamLevel;
   paperId: string;
   group: GroupId;
-  module: string; // e.g., "AS", "Company Law", "GST", "IT"
+  module: string; // section label, e.g., "AS", "Company Law", "GST", "Income Tax"
+  /** Official ICAI chapter number within its paper (1-based, matches the study material order). */
+  chapterNo: number;
+  /** Set only when one official chapter is split into separately tracked units (e.g. Heads of Income units 1-5). */
+  unitNo?: number;
   name: string;
   shortName: string; // concise 2-4 word label for compact matrices
   /** Marks per attempt in each of the last 10 CA attempts (index 0 oldest -> index 9 latest). 0 = not asked. */
@@ -152,6 +156,11 @@ export interface PaperMetrics {
   tierADone: number;
   tierATotal: number;
   remainingMarksEquivalent: number;
+  /** Chapter-wise syllabus compliance (each official chapter/unit counts once, unweighted). */
+  chapterTotal: number;
+  chapterTouched: number; // studied at least once
+  chapterCompliant: number; // reached target passes (and confidence >= 3 if rated)
+  compliancePct: number; // chapterCompliant / chapterTotal * 100
 }
 
 export interface OverallMetrics {
@@ -173,4 +182,8 @@ export interface OverallMetrics {
   attemptLabels: string[];
   /** Sum of avg marks across active topics per attempt index 0..9 */
   scopeMarksTotal: number;
+  chapterTotal: number;
+  chapterTouched: number;
+  chapterCompliant: number;
+  compliancePct: number;
 }
