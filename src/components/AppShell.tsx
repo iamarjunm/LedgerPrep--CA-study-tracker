@@ -94,7 +94,7 @@ export function AppShell() {
   const [addTopicPaperId, setAddTopicPaperId] = useState<string | null>(null);
   const [guideOpen, setGuideOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
-  const [todayStr] = useState<string>(() => toLocalDateStr());
+  const [todayStr, setTodayStr] = useState<string>('');
   const [celebrationSeq, setCelebrationSeq] = useState(0);
   const [celebrationText, setCelebrationText] = useState<string | null>(null);
   const [petReply, setPetReply] = useState<string | null>(null);
@@ -107,6 +107,7 @@ export function AppShell() {
   useEffect(() => {
     const timers = toastTimers.current;
     const initTimer = window.setTimeout(() => {
+      setTodayStr(toLocalDateStr());
       const saved = loadState();
       if (saved) {
         setState(saved);
@@ -206,7 +207,7 @@ export function AppShell() {
   );
 
   const overall = useMemo(() => {
-    if (!state) return null;
+    if (!state || !todayStr) return null;
     return computeOverallMetrics(
       state.topics[state.settings.exam],
       state.settings,
@@ -910,7 +911,7 @@ export function AppShell() {
     }, 2600);
   }, [catMood, petIndex]);
 
-  if (!state || !overall) {
+  if (!state || !overall || !todayStr) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-bg">
         <div className="flex items-center gap-3 text-ink-muted text-sm font-mono">
