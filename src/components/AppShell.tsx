@@ -834,6 +834,9 @@ export function AppShell() {
   );
 
   const studyStats = useMemo(() => {
+    if (!todayStr) {
+      return { streakDays: 0, daysSinceLastStudy: null };
+    }
     const studiedDates = new Set<string>();
     for (const ev of state?.activity ?? []) {
       if (ev.action === 'study' || ev.action === 'revise') {
